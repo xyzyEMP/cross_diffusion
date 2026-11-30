@@ -15,9 +15,15 @@
 | [07 实验与资源](07_experiments.md) | 当前实验入口与输入状态 |
 | [08 开发与验证](08_development.md) | 包边界和验证说明 |
 
+## 共同实验协议
+
+- [09 nuPlan→Tartan 统一协议](09_transfer_protocol.md) | 所有迁移方法共用的数据预算、训练、SPL 选模、早停与独立测试规则
+
 ## 实验记录
 
+- [0_HDP nuPlan 训练](experiments/0_hdp_nuplan.md) | 双卡服务器上的预处理、训练与 checkpoint 记录
 - [1_全量微调复现](experiments/1_全量微调复现.md) | 已核对的固定输入、历史结果与当前重跑状态
+- [2_fft：5-shot 数据与配对记录](experiments/2_fft.md) | 数据定位、审核证据和新增配对候选；公共规则见统一协议
 
 ## 历史资料
 

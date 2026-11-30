@@ -4,6 +4,7 @@ import torch.nn as nn
 
 from models.encoders.encoder import Encoder
 from models.diffusion.decoder import Decoder
+from models.diffusion.hdp_decoder import HDPDecoder
 
 
 class Diffusion_Planner(nn.Module):
@@ -63,8 +64,9 @@ class Diffusion_Planner_Decoder(nn.Module):
     def __init__(self, config):
         super().__init__()
 
-        self.decoder = Decoder(config)
-        self.initialize_weights()
+        self.decoder = HDPDecoder(config) if config.planner == "hdp" else Decoder(config)
+        if config.planner == "dp":
+            self.initialize_weights()
 
     def initialize_weights(self):
         # Initialize transformer layers:

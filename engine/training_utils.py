@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from engine.hdp_loss import hdp_loss
+
 def publish(obj,path,is_json=False):
  fd,name=tempfile.mkstemp(prefix="cross_diffusion_",suffix=".json" if is_json else ".pt");os.close(fd)
  try:
@@ -20,8 +22,25 @@ def publish(obj,path,is_json=False):
 def load_ckpt(model,path):
  x=torch.load(path,map_location="cpu",weights_only=False);s=x.get("ema_state_dict",x.get("model",x));s={k.removeprefix("module."):v for k,v in s.items()};model.load_state_dict(s,strict=True)
 
+def initialize_hdp_from_dp(model, source_model, checkpoint):
+    load_ckpt(source_model, checkpoint)
+    source = source_model.state_dict()
+    target = model.state_dict()
+    loaded = [key for key in target if key in source and source[key].shape == target[key].shape]
+    for key in loaded:
+        target[key] = source[key]
+    model.load_state_dict(target, strict=True)
+    return {
+        "loaded": loaded,
+        "reinitialized": [key for key in target if key not in loaded],
+        "unused_source": [key for key in source if key not in loaded],
+    }
+
 def loss_step(model,c,x,y,m,amp):
  x={k:v.cuda(non_blocking=True) for k,v in x.items()};x=c.observation_normalizer(x);y=y.cuda();m=m.cuda();B=len(y)
+ if c.planner == "hdp":
+  with torch.cuda.amp.autocast(enabled=amp):
+   return hdp_loss(model,c,x,y,m)
  cur=torch.zeros(B,11,1,4,device="cuda");cur[:,0,0]=x["ego_current_state"][:,:4];raw=torch.zeros(B,11,80,4,device="cuda");raw[:,0]=y;target=c.state_normalizer(raw)
  t=torch.rand(B,device="cuda")*.999+.001;mean,std=model.sde.marginal_prob(target,t);std=std.view(B,1,1,1)
  inp={**x,"sampled_trajectories":torch.cat([cur,mean+std*torch.randn_like(mean)],2),"diffusion_time":t}

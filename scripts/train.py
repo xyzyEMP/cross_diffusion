@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from models.diffusion.planner import Diffusion_Planner
+from models.diffusion.hdp_decoder import HDP_UPSTREAM_COMMIT
 from utils.config import Config
 from evaluation.metrics_navigation import aggregate
 from scripts.evaluate import (
@@ -20,6 +21,7 @@ from scripts.evaluate import (
 )
 from engine.training_utils import (
     load_ckpt,
+    initialize_hdp_from_dp,
     loss_step,
     publish,
     validate,
@@ -77,6 +79,7 @@ def main() -> None:
     parser.add_argument("--val-navigation-manifest", required=True)
     parser.add_argument("--args", required=True)
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--planner", choices=["dp", "hdp"], default="dp")
     parser.add_argument("--output", required=True)
     parser.add_argument("--budget", type=int, choices=[1, 10, 20, 50, 100], required=True)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -96,10 +99,35 @@ def main() -> None:
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
 
-    config = Config(args.args, None)
+    model_args = json.loads(Path(args.args).read_text())
+    model_args["planner"] = args.planner
+    if args.planner == "hdp":
+        source_config = Config(args.args, None)
+        if source_config.planner != "dp":
+            raise ValueError("HDP initialization requires the original DP --args and --checkpoint")
+        model_args.update({
+            "diffusion_model_type": "x_start",
+            "diffusion_supervision_type": "x_start",
+            "planning_hybrid_loss": 0.01,
+            "state_normalizer": {"mean": [0., 0., 0., 0.], "std": [0.5, 0.5, 1., 1.]},
+            "hdp_upstream_commit": HDP_UPSTREAM_COMMIT,
+        })
+    publish(model_args, output / "model_args.json", is_json=True)
+    config = Config(output / "model_args.json", None)
     config.device = "cuda"
     model = Diffusion_Planner(config)
-    load_ckpt(model, args.checkpoint)
+    if args.planner == "hdp":
+        initialization = initialize_hdp_from_dp(model, Diffusion_Planner(source_config), args.checkpoint)
+        initialization.update({
+            "source_args": args.args,
+            "source_checkpoint": args.checkpoint,
+            "selection": "ema_state_dict_then_model_then_raw",
+            "transfer": "identical_key_and_shape_only",
+        })
+        publish(initialization, output / "initialization.json", is_json=True)
+        print(json.dumps(initialization), flush=True)
+    else:
+        load_ckpt(model, args.checkpoint)
     model = model.cuda()
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(parameters, lr=1e-4, weight_decay=1e-4)
@@ -216,6 +244,7 @@ def main() -> None:
         {
             "model": best_state,
             "method": "pretrain_finetune",
+            "model_args": model_args,
             "budget": args.budget,
             "seed": args.seed,
             "selection": "macro_spl_macro_sr_low_macro_cr_macro_goal_progress_early_epoch",
@@ -226,6 +255,7 @@ def main() -> None:
     publish(
         {
             "model": model.state_dict(),
+            "model_args": model_args,
             "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
             "scheduler": scheduler.state_dict(),
@@ -237,6 +267,8 @@ def main() -> None:
     result = {
         "status": "complete",
         "protocol": "finetune_navigation_selection_earlystop_v1",
+        "planner": config.planner,
+        "model_args": model_args,
         "budget": args.budget,
         "seed": args.seed,
         "target_samples": len(train_dataset),

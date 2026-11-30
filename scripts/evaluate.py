@@ -41,7 +41,10 @@ def controller_segment(pred,max_distance=1.0,step=.1):
  return np.column_stack([np.interp(s,arc,p[:,0]),np.interp(s,arc,p[:,1])])
 
 def load_model(method,checkpoint,args):
- c=Config(args,None);c.device='cuda';base=Diffusion_Planner(c);m=base.cuda();z=torch.load(checkpoint,map_location='cpu',weights_only=False);state=z.get('ema_state_dict',z.get('model',z));state={k.removeprefix('module.'):v for k,v in state.items()};m.load_state_dict(state,strict=True);m.eval();return c,m
+ z=torch.load(checkpoint,map_location='cpu',weights_only=False)
+ if 'model_args' in z and z['model_args'] != json.loads(Path(args).read_text()):
+  raise ValueError('Checkpoint configuration mismatch: pass its saved model_args.json as --args')
+ c=Config(args,None);c.device='cuda';base=Diffusion_Planner(c);m=base.cuda();state=z.get('ema_state_dict',z.get('model',z));state={k.removeprefix('module.'):v for k,v in state.items()};m.load_state_dict(state,strict=True);m.eval();return c,m
 
 def rollout(record,c,model,episode_index,max_replans=16,inference_seed=10000):
  sparse=np.load(record['route_set']['map_reference'],allow_pickle=False);goal=np.asarray(record['fixed_goal']['xy_local'],float);prepared=prepare_episode(record,'anymal');_,blocked,start,_,cells,shortest,_,invalid=prepared
