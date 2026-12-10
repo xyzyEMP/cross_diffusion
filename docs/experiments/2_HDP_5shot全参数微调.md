@@ -204,3 +204,11 @@ bash /tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_launch/
 ```bash
 bash /tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_4gpu_launch/launch.sh
 ```
+
+首次四卡启动 run `20261210_dp_5shot_one_step_6Fmxwb` 在导入阶段退出，FFT/joint 退出码均为 1，尚未进入训练。根因是运行快照漏拷 `configs` Python 包，`datasets/tartanground/features.py` 导入 `configs.dataset.tartanground` 失败。失败 run 与日志保留。
+
+启动脚本及训练源码记录已补入 `configs/**/*.py`，不改训练和评估语义。修正版启动包使用新的 `/tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_4gpu_launch_v2`；验证应从脚本实际复制出的运行快照执行入口导入，而非只检查完整部署源码。部署检查状态记录于包内 `deployment.json`，不自动重启。
+
+```bash
+bash /tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_4gpu_launch_v2/launch.sh
+```

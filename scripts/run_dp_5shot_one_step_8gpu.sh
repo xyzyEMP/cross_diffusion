@@ -60,7 +60,7 @@ from pathlib import Path
 import shutil
 import sys
 root, snapshot = map(Path, sys.argv[1:])
-for name in ("models", "engine", "datasets", "evaluation", "scripts", "utils"):
+for name in ("models", "engine", "datasets", "evaluation", "scripts", "utils", "configs"):
     folder = root / name
     if not folder.is_dir():
         raise FileNotFoundError(folder)

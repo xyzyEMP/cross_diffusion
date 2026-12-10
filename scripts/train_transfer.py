@@ -48,7 +48,7 @@ class SPLSelection:
 def record_source_snapshot(output, commit):
     root = Path(__file__).resolve().parents[1]
     source = {str(p.relative_to(root)): p.read_text()
-              for folder in ("models", "engine", "datasets", "evaluation", "scripts", "utils")
+              for folder in ("models", "engine", "datasets", "evaluation", "scripts", "utils", "configs")
               for p in (root / folder).rglob("*.py")}
     if commit is None:
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
