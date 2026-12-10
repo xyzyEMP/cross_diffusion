@@ -194,3 +194,13 @@ bash scripts/run_dp_5shot_one_step_8gpu.sh
 ```bash
 bash /tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_launch/launch.sh
 ```
+
+#### 四卡顺序运行更新
+
+因当前仅四张卡空闲，现有 `scripts/run_dp_5shot_one_step_8gpu.sh` 保留文件名，改为只接受四张可见 GPU。同一组四卡先执行 FFT 的训练、闭环测试和开环测试，结束后再执行 joint；每组仍为四卡 DDP，4+1 批次、seed、学习率、选模和一步预测设置不变。两组分别记录日志和退出码，任一失败最终返回非零。
+
+新的独立启动包为 `/tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_4gpu_launch`，保留之前的八卡启动包。若任务环境仍能看到八张卡，启动前显式设置 `CUDA_VISIBLE_DEVICES` 为实际空闲的四张卡编号。此轮只更新部署，不启动实验。
+
+```bash
+bash /tj-share/yue.liang/cross-diffusion/runs/20261210_dp_5shot_one_step_4gpu_launch/launch.sh
+```

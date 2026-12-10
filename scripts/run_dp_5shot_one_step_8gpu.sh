@@ -5,7 +5,7 @@ if [[ ${1:-} == --help ]]; then
     cat <<'EOF'
 Usage: bash scripts/run_dp_5shot_one_step_8gpu.sh
 
-Runs FFT and joint 5-shot direct-sampling experiments, each with four-GPU DDP.
+Runs FFT then joint sequentially on the same four GPUs, each with four-GPU DDP.
 Set SEED to override the default seed 23. Inputs and the Python environment are fixed.
 EOF
     exit 0
@@ -35,9 +35,9 @@ done
 [[ -r $scenarios && -r $map && -r $openloop ]] || { echo "Unreadable input directory" >&2; exit 1; }
 
 gpu_count=$("$py" -c 'import torch; print(torch.cuda.device_count())')
-[[ $gpu_count == 8 ]] || { echo "Exactly eight visible GPUs required; found $gpu_count" >&2; exit 1; }
-IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-[[ ${#devices[@]} == 8 ]] || { echo "CUDA_VISIBLE_DEVICES must map exactly eight GPUs" >&2; exit 1; }
+[[ $gpu_count == 4 ]] || { echo "Exactly four visible GPUs required; found $gpu_count" >&2; exit 1; }
+IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
+[[ ${#devices[@]} == 4 ]] || { echo "CUDA_VISIBLE_DEVICES must map exactly four GPUs" >&2; exit 1; }
 
 mkdir -p "$runs_root"
 run=$(mktemp -d "$runs_root/$(date -u +%Y%m%d)_dp_5shot_one_step_XXXXXX")
@@ -77,7 +77,7 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
     printf 'repo=%s\ncommit=%s\nseed=%s\nsource_snapshot=%s\n' "$repo" "$commit" "$seed" "$run/source"
     printf 'DP=%s\ncache=%s\npairs=%s\nval_manifest=%s\ntest_manifest=%s\n' "$dp" "$cache" "$pairs" "$manifests/val_tasks.jsonl" "$manifests/test_tasks.jsonl"
     printf 'scenarios=%s\nmap=%s\nopen_loop_data=%s\nopen_loop_manifest=%s\n' "$scenarios" "$map" "$openloop" "$openloop/manifest.json"
-    printf 'loss=existing dp_loss\nsampling=direct\nddp_world_size=4\nglobal_dog_batch=4\nupdates_per_epoch=2\ntraining_torch_seed=seed+rank\nepoch_pair_sampling_seed=common_seed\nFFT GPUs=%s,%s,%s,%s\njoint GPUs=%s,%s,%s,%s\n' "${devices[0]}" "${devices[1]}" "${devices[2]}" "${devices[3]}" "${devices[4]}" "${devices[5]}" "${devices[6]}" "${devices[7]}"
+    printf 'loss=existing dp_loss\nsampling=direct\nscheduling=sequential_fft_then_joint\nddp_world_size=4\nglobal_dog_batch=4\nupdates_per_epoch=2\ntraining_torch_seed=seed+rank\nepoch_pair_sampling_seed=common_seed\nFFT GPUs=%s,%s,%s,%s\njoint GPUs=%s,%s,%s,%s\n' "${devices[0]}" "${devices[1]}" "${devices[2]}" "${devices[3]}" "${devices[0]}" "${devices[1]}" "${devices[2]}" "${devices[3]}"
 } > "$run/run_record.txt"
 printf 'Run=%s\n' "$run"
 
@@ -105,11 +105,11 @@ lane() (
         --data-root "$openloop" --manifest "$openloop/manifest.json" --test-manifest "$manifests/test_tasks.jsonl" \
         --device cpu --output "$run/open_loop/$method"
 )
-lane fft "$(group "${devices[@]:0:4}")" > "$run/fft.log" 2>&1 & fft_pid=$!
-lane joint "$(group "${devices[@]:4:4}")" > "$run/joint.log" 2>&1 & joint_pid=$!
 fft_status=0
 joint_status=0
+lane fft "$(group "${devices[@]}")" > "$run/fft.log" 2>&1 & fft_pid=$!
 wait "$fft_pid" || fft_status=$?
+lane joint "$(group "${devices[@]}")" > "$run/joint.log" 2>&1 & joint_pid=$!
 wait "$joint_pid" || joint_status=$?
 printf 'fft_exit=%s\njoint_exit=%s\n' "$fft_status" "$joint_status" > "$run/lane_exit_codes.txt"
 if (( fft_status != 0 )); then exit "$fft_status"; fi
