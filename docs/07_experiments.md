@@ -4,7 +4,11 @@
 
 ## 固定连接与路径
 
-服务器使用 `ssh -p 56137 root@220.196.169.30` 登录。命令从项目根目录执行；Python 使用 `PY=/root/miniconda3/envs/diffusion-planner/bin/python3.9`。这是服务器上 conda 环境 `diffusion-planner` 的可执行文件，不要自行切换环境。
+本次 DP 实验 2/3 使用 `ssh -p 56163 root@220.196.169.30` 登录，已核对两张 NVIDIA L20 可用。此前端口 `56137` 的会话没有可见 GPU，其已有产物继续只读使用。命令从项目根目录或本次运行的代码快照执行；Python 使用 `PY=/root/miniconda3/envs/diffusion-planner/bin/python3.9`。这是服务器上 conda 环境 `diffusion-planner` 的可执行文件，不要自行切换环境。
+
+2026-12-02 用户另行授权 `ssh -p 56137 root@220.196.169.30` 参与 nuPlan NPZ 的日志映射与解包。该机使用同一 Python 路径；已确认两机共享 `/tj-share` 中本次处理目录，双机任务记录见 [NPZ 划分](experiments/nuplan_npz_split.md)。
+
+本次已有 nuPlan NPZ 的划分结果直接存放于 `/tj-share/nuscenes/nuplan/NPZ/train`、`test`、`val`，使用独立 `.npz` 文件。处理脚本、日志和划分清单保存于本次 nuPlan `RUN_DIR`；原始 pack 在解包核验完成后归档到该 run 的 `source_archive/`。
 
 | 变量/路径 | 用途 | 固定位置/规则 |
 |---|---|---|
@@ -17,6 +21,8 @@
 | `RUN_DIR` | 本次运行目录 | `$RUNS_ROOT/$EXP_ID` |
 
 `EXP_ID` 对应 `$RUNS_ROOT` 的直接子目录，因此只有该层目录名必须以日期开头。`RUN_DIR` 内的 checkpoint、summary、日志等文件及子目录沿用工具的现有命名，不要求加日期前缀。
+
+2026-12-09 用户授权实验 4.2/4.3 的八卡续跑使用共享盘 `/tj-share/yue.liang/cross-diffusion/runs` 作为本次 `RUNS_ROOT`，以便自定义任务的新容器访问。旧 `/root/cross_workdir` 中的 checkpoint、代码和必要输入复制到本次新日期 run，原件保留；具体复制清单和续跑命令记录在对应实验文档中。
 
 ## 文件落点与操作约束
 
@@ -32,7 +38,7 @@
 | 临时文件 | 可使用 `/tmp` 中带任务标识的文件；需要保留的运行证据也保存到所属 `$RUN_DIR` |
 | 实验文档 | `docs/experiments/<experiment>.md`；记录 run ID、实际代码/输入/输出地址、参数、完成状态和结果。通用路径规则只维护在本页 |
 
-新实验在创建输出前确认 `$RUN_DIR` 不存在；每次运行使用新的日期前缀 ID，不复用已有目录。执行记录实际启动命令、输入/输出地址，并区分训练、验证和测试数据。路径未规定或不可用时先确认，不选择静默替代位置。新规则不要求改写历史文档；例如 [1_全量微调复现](experiments/1_全量微调复现.md) 保留该次运行的历史地址。
+新实验在创建输出前确认 `$RUN_DIR` 不存在；每次运行使用新的日期前缀 ID，不复用已有目录。执行记录实际启动命令、输入/输出地址，并区分训练、验证和测试数据。路径未规定或不可用时先确认，不选择静默替代位置。新规则不要求改写历史文档；例如 [1_DP 全量微调上限参考](experiments/1_DP全量微调上限参考.md) 保留该次运行的历史地址。
 
 ## 官方 HDP 的 nuPlan 训练
 
@@ -40,7 +46,9 @@
 
 原始训练日志位于 `/tj-share/nuscenes/nuplan/dataset/nuplan-v1.1/splits/trainval`，地图位于 `/tj-share/nuscenes/nuplan/dataset/maps`。官方 `nuplan_train.json` 中的 13,180 个日志均已核对存在；这是日志数，不是场景或 NPZ 样本数。训练入口需要官方预处理得到的 NPZ 目录和文件名 JSON，不能直接读取原始 DB。
 
-用户已确认先全量预处理再训练。脚本默认 `PREPARE_DATA=1`，在快照内将官方示例的 `total_scenarios=10` 改为 `None`，保留其余官方场景筛选与 shuffle 行为。NPZ 写到 `$RUN_DIR/data/npz`，列表写到 `$RUN_DIR/source/diffusion_planner_training.json`，之后启动 4 进程训练。默认全局 batch 为 2048（每 GPU 512）、500 epochs、学习率 `5e-4`、训练 seed 3407；这些值可在脚本顶部修改。官方预处理没有固定随机种子，生成列表的实际顺序以保存的 JSON 和哈希为准。日志为 `$RUN_DIR/launch.log`，模型及加载明细由官方入口写入 `$RUN_DIR/training_log/$EXP_ID/<timestamp>/`。
+用户已确认先全量预处理再训练。脚本默认 `PREPARE_DATA=1`，在快照内将官方示例的 `total_scenarios=10` 改为 `None`，保留其余官方场景筛选与 shuffle 行为。NPZ 写到 `$RUN_DIR/data/npz`，列表写到 `$RUN_DIR/source/diffusion_planner_training.json`，之后启动 4 进程训练。默认全局 batch 为 2048（每 GPU 512）、500 epochs、学习率 `5e-4`、训练 seed 3407；这些值可在脚本顶部修改。官方预处理没有固定随机种子，生成列表的实际顺序以保存的 JSON 内容为准。日志为 `$RUN_DIR/launch.log`，模型及加载明细由官方入口写入 `$RUN_DIR/training_log/$EXP_ID/<timestamp>/`。
+
+新运行的特征提取使用 `PREPROCESS_WORKERS=4` 个独立进程，设为 `1` 则走官方串行循环；`NUM_WORKERS` 仍只控制训练 DataLoader。并行计算沿用同一单场景函数，待处理队列最多为进程数的两倍，主进程按输入场景顺序写 NPZ，保持重名输出的覆盖顺序。每个 worker 独立重建 scenario，不继承父进程完整场景列表；完整列表仍由原官方入口构建。修改只对新建的源码快照生效，运行中的任务不会热切换。
 
 GPU 自定义任务的命令为：
 
@@ -48,15 +56,15 @@ GPU 自定义任务的命令为：
 bash /tj-share/yue.liang/cross-diffusion/scripts/train_hdp_nuplan.sh
 ```
 
-已有完整缓存时，设置 `PREPARE_DATA=0`、`TRAIN_SET` 和 `TRAIN_SET_LIST` 为该缓存及列表的绝对路径，直接复用；不要重新生成。每次训练仍使用新的日期运行目录。脚本保留实际命令、源码快照、输入哈希和依赖版本。
+已有完整缓存时，设置 `PREPARE_DATA=0`、`TRAIN_SET` 和 `TRAIN_SET_LIST` 为该缓存及列表的绝对路径，直接复用；不要重新生成。每次训练仍使用新的日期运行目录。脚本保留实际命令、源码快照、输入路径和依赖版本，不执行文件摘要校验。
 
 用户已确认使用新的 `SOURCE_ROOT` 下的 DP 权重。其 SHA256 为 `7a441df91ebe1c912d8262010c40486da24f425f757e2b4228072e251ab67d45`；args SHA256 为 `7e62b89a50953f133d55484777e54490f7f24e58feec1efcf696bcc7b91bdf10`，与原实验 args 一致。历史记录没有原 checkpoint 的哈希，不能据此声明两个权重文件完全相同。
 
-当前 SSH 会话未分配可见 GPU；实际训练需在 GPU 自定义任务中执行。官方日志模块在离线模式下也需要 `wandb`，本次已获准在固定环境补装 `wandb==0.25.0` 及缺失依赖。脚本不安装环境或自动申请 GPU。
+此前端口 `56137` 的 SSH 会话未分配可见 GPU；该官方 HDP 流程的实际训练需在 GPU 自定义任务中执行。官方日志模块在离线模式下也需要 `wandb`，该流程已获准在固定环境补装 `wandb==0.25.0` 及缺失依赖。脚本不安装环境或自动申请 GPU。
 
 ## 已有输入示例
 
-下列 cache、验证 manifest 和测试 manifest 是已有输入，示例只读引用它们。测试 manifest 的历史位置及其实际记录见 [1_全量微调复现](experiments/1_全量微调复现.md)。新原始数据根 `$DATA_ROOT` 与包含这些已有 cache/manifest 的 `$INPUT_ROOT` 是不同用途，不应混用。manifest 内引用的地图文件也必须可读。
+下列 cache、验证 manifest 和测试 manifest 是已有输入，示例只读引用它们。测试 manifest 的历史位置及其实际记录见 [1_DP 全量微调上限参考](experiments/1_DP全量微调上限参考.md)。新原始数据根 `$DATA_ROOT` 与包含这些已有 cache/manifest 的 `$INPUT_ROOT` 是不同用途，不应混用。manifest 内引用的地图文件也必须可读。
 
 ## CLI 参数
 

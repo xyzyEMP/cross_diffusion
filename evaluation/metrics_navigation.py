@@ -5,11 +5,15 @@ def path_length(path):
     x=np.asarray(path,float)
     return float(np.linalg.norm(np.diff(x[:,:2],axis=0),axis=1).sum()) if len(x)>1 else 0.0
 
+def goal_progress(initial_goal_distance_m, final_goal_distance_m):
+    initial = float(initial_goal_distance_m)
+    return (initial - float(final_goal_distance_m)) / max(initial, 1e-9)
+
 def episode_metrics(*,success,collision,shortest_path_m,executed_path,initial_goal_distance_m,final_goal_distance_m,termination_reason):
     travelled=path_length(executed_path)
     spl=(float(shortest_path_m)/max(float(shortest_path_m),travelled,1e-9)
          if bool(success) and np.isfinite(shortest_path_m) else 0.0)
-    progress=(float(initial_goal_distance_m)-float(final_goal_distance_m))/max(float(initial_goal_distance_m),1e-9)
+    progress=goal_progress(initial_goal_distance_m, final_goal_distance_m)
     return {"success":int(bool(success)),"collision":int(bool(collision)),"spl":spl,"path_length_m":travelled,"shortest_path_m":float(shortest_path_m),"goal_progress":float(progress),"stuck":int(termination_reason=="stuck"),"route_failure":int(termination_reason=="route_failure"),"termination_reason":termination_reason}
 
 def aggregate(rows):

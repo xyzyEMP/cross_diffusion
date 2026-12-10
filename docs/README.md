@@ -22,8 +22,11 @@
 ## 实验记录
 
 - [0_HDP nuPlan 训练](experiments/0_hdp_nuplan.md) | 双卡服务器上的预处理、训练与 checkpoint 记录
-- [1_全量微调复现](experiments/1_全量微调复现.md) | 已核对的固定输入、历史结果与当前重跑状态
-- [2_fft：5-shot 数据与配对记录](experiments/2_fft.md) | 数据定位、审核证据和新增配对候选；公共规则见统一协议
+- [1_DP 全量微调上限参考](experiments/1_DP全量微调上限参考.md) | 已核对的固定输入、历史结果与当前重跑状态
+- [2_DP 5-shot 全参数微调](experiments/2_HDP_5shot全参数微调.md) | FFT 目标域微调与 joint 源域监督回放对照；方法、输入与执行状态
+
+- [3_DP 5-shot 方向分布对齐](experiments/3_方向分布对齐.md) | DP 完整生成样本的方向 MMD，以及源域回放对照
+- [4_共享原型起点](experiments/4_共享原型起点.md) | nuPlan flow 上的配对原型更新、source replay 与重反演记忆
 
 ## 历史资料
 

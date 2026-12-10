@@ -1,6 +1,6 @@
 # 数据与数据流程
 
-模型运行使用已准备好的 target feature cache 与 navigation manifests。训练、验证和测试不在两个模型入口中重新生成 split 或缓存。通用路径和 CLI 参数见[实验与资源](07_experiments.md)；1_全量微调复现的固定输入核对和样本数量见[实验记录](experiments/1_全量微调复现.md)。
+模型运行使用已准备好的 target feature cache 与 navigation manifests。训练、验证和测试不在两个模型入口中重新生成 split 或缓存。通用路径和 CLI 参数见[实验与资源](07_experiments.md)；1_全量微调复现的固定输入核对和样本数量见[实验记录](experiments/1_DP全量微调上限参考.md)。
 
 ## 模型运行输入
 

@@ -17,7 +17,7 @@ class Config:
         for key, value in args_dict.items():
             setattr(self, key, value)
         self.planner = args_dict.get('planner', 'dp')
-        if self.planner not in ('dp', 'hdp'):
+        if self.planner not in ('dp', 'hdp', 'prototype_flow', 'dp_prototype'):
             raise ValueError(f"Unknown planner: {self.planner}")
         self.state_normalizer = StateNormalizer(self.state_normalizer['mean'], self.state_normalizer['std'])
         self.observation_normalizer = ObservationNormalizer({

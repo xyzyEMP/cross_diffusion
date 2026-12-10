@@ -12,6 +12,11 @@ from datasets.route_builder import OccupancyRouteSetBuilder,RouteSpec
 from evaluation.goal_benchmark import prepare_episode
 from evaluation.collision import path_collision
 from evaluation.metrics_navigation import aggregate,episode_metrics
+from evaluation.shortest_path import astar
+
+MAX_ACTIONS = 500
+ACTION_DISTANCE_M = .25
+SUCCESS_DISTANCE_M = .2
 
 def load_segments(manifest):
  rows=[json.loads(line) for line in Path(manifest).open() if line.strip()]
@@ -31,13 +36,16 @@ def route_inputs(c,sparse,goal,current,yaw):
  inp={'ego_current_state':np.array([0,0,math.cos(yaw),math.sin(yaw),0,0,0,0,0,0],np.float32),'neighbor_agents_past':z(c.agent_num,c.time_len,c.agent_state_dim),'static_objects':z(c.static_objects_num,c.static_objects_state_dim),'lanes':lanes,'lanes_speed_limit':z(c.lane_num,1),'lanes_has_speed_limit':np.zeros((c.lane_num,1),bool),'route_lanes':routes,'route_lanes_speed_limit':z(c.route_num,1),'route_lanes_has_speed_limit':np.zeros((c.route_num,1),bool)}
  return {k:torch.from_numpy(v)[None].cuda() for k,v in inp.items()},q
 
-def controller_segment(pred,max_distance=1.0,step=.1):
- p=np.asarray(pred,float)[:,:2];p=p[np.isfinite(p).all(1)]
+def controller_segment(pred,max_distance=ACTION_DISTANCE_M,step=.1):
+ p=np.asarray(pred,float)
+ if p.ndim!=2 or p.shape[1]<2 or not np.isfinite(p).all():raise ValueError('Prediction must be a finite [T,>=2] trajectory')
+ if max_distance<=0 or step<=0:raise ValueError('Action distance and sampling step must be positive')
+ p=p[:,:2]
  if not len(p):return np.zeros((1,2))
- p=np.vstack(([0.,0.],p));d=np.linalg.norm(np.diff(p,axis=0),axis=1);keep=np.r_[True,d>1e-5];p=p[keep]
+ p=np.vstack(([0.,0.],p));d=np.linalg.norm(np.diff(p,axis=0),axis=1);keep=np.r_[True,d>0];p=p[keep]
  if len(p)<2:return np.zeros((1,2))
- arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(p,axis=0),axis=1))];end=min(max_distance,arc[-1]);s=np.arange(step,end+1e-6,step)
- if not len(s):return np.zeros((1,2))
+ arc=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(p,axis=0),axis=1))];end=min(max_distance,arc[-1])
+ s=np.unique(np.r_[np.arange(step,end,step),arc[(arc>0)&(arc<end)],end])
  return np.column_stack([np.interp(s,arc,p[:,0]),np.interp(s,arc,p[:,1])])
 
 def load_model(method,checkpoint,args):
@@ -46,33 +54,33 @@ def load_model(method,checkpoint,args):
   raise ValueError('Checkpoint configuration mismatch: pass its saved model_args.json as --args')
  c=Config(args,None);c.device='cuda';base=Diffusion_Planner(c);m=base.cuda();state=z.get('ema_state_dict',z.get('model',z));state={k.removeprefix('module.'):v for k,v in state.items()};m.load_state_dict(state,strict=True);m.eval();return c,m
 
-def rollout(record,c,model,episode_index,max_replans=16,inference_seed=10000):
+def rollout(record,c,model,episode_index,max_replans=MAX_ACTIONS,inference_seed=10000):
  sparse=np.load(record['route_set']['map_reference'],allow_pickle=False);goal=np.asarray(record['fixed_goal']['xy_local'],float);prepared=prepare_episode(record,'anymal');_,blocked,start,_,cells,shortest,_,invalid=prepared
  if cells is None:return finish(record,np.zeros((1,2)),goal,shortest,False,False,'route_failure',0,0.)
  if invalid:return finish(record,np.zeros((1,2)),goal,shortest,False,False,'invalid_map_episode',0,0.)
- current=np.zeros(2);yaw=0.;executed=[current.copy()];stalled=0;lat=[];reason='timeout';collision=False
+ current=np.zeros(2);yaw=0.;executed=[current.copy()];lat=[];reason='timeout';collision=False;actions=0
  for rep in range(max_replans):
+  _,remaining=astar(blocked,tuple(np.rint(current/.5+start).astype(int)),tuple(cells[-1]),.5)
+  if not np.isfinite(remaining):reason='route_failure';break
+  if remaining<SUCCESS_DISTANCE_M:reason='success';actions+=1;break
   inp,q=route_inputs(c,sparse,goal,current,yaw)
   if not q['route_candidate_mask'].any():reason='route_failure';break
+  actions+=1
   inp=c.observation_normalizer(inp);torch.manual_seed(inference_seed+episode_index*100+rep);torch.cuda.manual_seed(inference_seed+episode_index*100+rep);t=time.perf_counter()
   with torch.no_grad():
    _,o=model(inp)
   torch.cuda.synchronize();lat.append(time.perf_counter()-t);seg=controller_segment(o['prediction'][0,0].float().cpu().numpy())
-  absolute=current[None]+seg;hit,idx=path_collision(absolute,blocked,start)
+  absolute=current[None]+seg;hit,_=path_collision(np.vstack((current,absolute)),blocked,start)
   if hit:
-   if idx:absolute=absolute[:idx[0]+1]
-   executed.extend(absolute.tolist());collision=True;reason='collision';break
-  travelled=float(np.linalg.norm(absolute[-1]-current)) if len(absolute) else 0.;stalled=stalled+1 if travelled<.05 else 0
+   collision=True;continue
   if len(absolute):
    delta=absolute[-1]-current;current=absolute[-1];executed.extend(absolute.tolist())
    if np.linalg.norm(delta)>1e-4:yaw=math.atan2(delta[1],delta[0])
-  if np.linalg.norm(current-goal)<=.75:reason='success';break
-  if stalled>=3:reason='stuck';break
- return finish(record,np.asarray(executed),goal,shortest,reason=='success',collision,reason,rep+1,float(np.mean(lat)) if lat else 0.)
+ return finish(record,np.asarray(executed),goal,shortest,reason=='success',collision,reason,len(lat),float(np.mean(lat)) if lat else 0.,actions)
 
-def finish(r,path,goal,shortest,success,collision,reason,replans,latency):
+def finish(r,path,goal,shortest,success,collision,reason,replans,latency,actions=0):
  m=episode_metrics(success=success,collision=collision,shortest_path_m=shortest,executed_path=path,initial_goal_distance_m=float(np.linalg.norm(goal)),final_goal_distance_m=float(np.linalg.norm(path[-1]-goal)),termination_reason=reason)
- return {**m,'sample_id':r['sample_id'],'episode_id':r['episode_id'],'segment_index':r['segment_index'],'anchor_index':r['anchor_index'],'segment_end_index':r['segment_end_index'],'map_id':r['map_id'],'branch':r['branch'],'goal_distance_m':float(np.linalg.norm(goal)),'replans':replans,'mean_inference_s':latency,'included_in_denominator':reason!='invalid_map_episode'}
+ return {**m,'sample_id':r['sample_id'],'episode_id':r['episode_id'],'segment_index':r['segment_index'],'anchor_index':r['anchor_index'],'segment_end_index':r['segment_end_index'],'map_id':r['map_id'],'branch':r['branch'],'goal_distance_m':float(np.linalg.norm(goal)),'replans':replans,'actions':actions,'stop_called':reason=='success','mean_inference_s':latency,'included_in_denominator':reason!='invalid_map_episode'}
 
 def episode_macro(rows):
  groups={}

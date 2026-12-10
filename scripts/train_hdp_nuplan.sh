@@ -6,6 +6,7 @@ PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON=${PYTHON:-/root/miniconda3/envs/diffusion-planner/bin/python3.9}
 HDP_DIR=${HDP_DIR:-"$PROJECT_ROOT/third_party/Hyper-Diffusion-Planner/HDP-nuplan"}
 PREPARE_DATA=${PREPARE_DATA:-1} # 首次全量预处理；复用已有缓存时改为 0 并填写下面两项。
+PREPROCESS_RESUME_DIR=${PREPROCESS_RESUME_DIR:-} # 未完成预处理的旧 NPZ 目录；完整校验后复制并跳过。
 RAW_TRAIN_DIR=${RAW_TRAIN_DIR:-/tj-share/nuscenes/nuplan/dataset/nuplan-v1.1/splits/trainval}
 MAP_DIR=${MAP_DIR:-/tj-share/nuscenes/nuplan/dataset/maps}
 TRAIN_SET=${TRAIN_SET:-}
@@ -19,22 +20,26 @@ TRAIN_EPOCHS=${TRAIN_EPOCHS:-500}
 LEARNING_RATE=${LEARNING_RATE:-5e-4}
 SEED=${SEED:-3407}
 NUM_WORKERS=${NUM_WORKERS:-4} # 每个 GPU 进程。
+PREPROCESS_WORKERS=${PREPROCESS_WORKERS:-4} # 独立 CPU 特征提取进程；1 为串行。
 EXPECTED_HDP_COMMIT=f37cb9ffc36986510691155126a1fe7a0ea89c32
 
+[[ "$PREPROCESS_WORKERS" =~ ^[1-9][0-9]*$ ]] || { echo 'PREPROCESS_WORKERS must be positive' >&2; exit 1; }
 [[ -x "$PYTHON" ]] || { echo "Python not executable: $PYTHON" >&2; exit 1; }
 case "$PREPARE_DATA" in
     1)
         [[ -d "$RAW_TRAIN_DIR" && -d "$MAP_DIR" ]] || { echo 'Missing raw nuPlan DB/map directory' >&2; exit 1; }
         [[ -z "$TRAIN_SET" && -z "$TRAIN_SET_LIST" ]] || { echo 'Set PREPARE_DATA=0 to reuse an existing cache' >&2; exit 1; }
+        [[ -z "$PREPROCESS_RESUME_DIR" || -d "$PREPROCESS_RESUME_DIR" ]] || { echo 'Missing preprocessing resume directory' >&2; exit 1; }
         ;;
     0)
+        [[ -z "$PREPROCESS_RESUME_DIR" ]] || { echo 'PREPROCESS_RESUME_DIR requires PREPARE_DATA=1' >&2; exit 1; }
         : "${TRAIN_SET:?Set TRAIN_SET to the preprocessed nuPlan NPZ directory}"
         : "${TRAIN_SET_LIST:?Set TRAIN_SET_LIST to its training filename-list JSON}"
         [[ -d "$TRAIN_SET" && -r "$TRAIN_SET_LIST" ]] || { echo 'Missing preprocessed NPZ directory or training list' >&2; exit 1; }
         ;;
     *) echo 'PREPARE_DATA must be 0 or 1' >&2; exit 1 ;;
 esac
-for file in "$DP_CHECKPOINT" "$HDP_DIR/train_predictor.py" "$HDP_DIR/data_process.py" "$HDP_DIR/nuplan_train.json" "$HDP_DIR/normalization.json"; do
+for file in "$DP_CHECKPOINT" "$HDP_DIR/train_predictor.py" "$HDP_DIR/data_process.py" "$HDP_DIR/nuplan_train.json" "$HDP_DIR/normalization.json" "$PROJECT_ROOT/datasets/nuplan_parallel.py" "$PROJECT_ROOT/scripts/hdp_parallel_preprocess.patch"; do
     [[ -r "$file" ]] || { echo "Missing input: $file" >&2; exit 1; }
 done
 [[ "$GPU_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo 'GPU_IDS must be comma-separated GPU indices' >&2; exit 1; }
@@ -44,7 +49,7 @@ NPROC=${#gpu_devices[@]}
     echo 'BATCH_SIZE must be positive and divisible by the GPU count' >&2; exit 1;
 }
 [[ "$EXP_ID" =~ ^[0-9]{8}_[a-zA-Z0-9_.-]+$ ]] || { echo 'EXP_ID must start with YYYYMMDD_ and contain no path separators' >&2; exit 1; }
-for command in git patch tee sha256sum; do command -v "$command" >/dev/null; done
+for command in git patch tee; do command -v "$command" >/dev/null; done
 HDP_REPO=$(cd -- "$HDP_DIR/.." && pwd -P)
 [[ "$(git --git-dir="$HDP_REPO/.git" --work-tree="$HDP_REPO" rev-parse HEAD)" == "$EXPECTED_HDP_COMMIT" ]] || {
     echo "Expected official HDP commit $EXPECTED_HDP_COMMIT; review a changed version before training" >&2; exit 1;
@@ -61,9 +66,11 @@ SOURCE="$RUN_DIR/source"
 mkdir -- "$SOURCE"
 cp -a -- "$HDP_DIR/hdp_nuplan" "$SOURCE/"
 cp -- "$HDP_DIR/train_predictor.py" "$HDP_DIR/data_process.py" "$HDP_DIR/nuplan_train.json" "$HDP_DIR/normalization.json" "$SOURCE/"
+cp -- "$PROJECT_ROOT/datasets/nuplan_parallel.py" "$SOURCE/hdp_nuplan/data_process/parallel.py"
+cp -- "$PROJECT_ROOT/scripts/hdp_parallel_preprocess.patch" "$RUN_DIR/preprocess_parallel.patch"
 cp -- "${BASH_SOURCE[0]}" "$RUN_DIR/launch.sh"
 printf '%s\n' "$EXPECTED_HDP_COMMIT" > "$RUN_DIR/upstream_commit.txt"
-sha256sum "$DP_CHECKPOINT" "$SOURCE/normalization.json" "$SOURCE/nuplan_train.json" > "$RUN_DIR/input_sha256.txt"
+printf 'dp_checkpoint=%s\nnormalization=%s\ntraining_log_list=%s\n' "$DP_CHECKPOINT" "$SOURCE/normalization.json" "$SOURCE/nuplan_train.json" > "$RUN_DIR/input_paths.txt"
 "$PYTHON" -m pip freeze > "$RUN_DIR/environment.txt"
 
 # 只修改本次运行的源码快照；先初始化模型，再由官方入口创建 DDP、EMA 和优化器。
@@ -134,6 +141,7 @@ cat > "$RUN_DIR/dp_initialization.patch" <<'PATCH'
      parser.add_argument('--agent_num', type=int, help='number of agents', default=32)
 PATCH
 patch --batch --fuzz=0 -d "$SOURCE" -p1 < "$RUN_DIR/dp_initialization.patch"
+patch --batch --fuzz=0 -d "$SOURCE" -p1 < "$RUN_DIR/preprocess_parallel.patch"
 
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$SOURCE${PYTHONPATH:+:$PYTHONPATH}"
@@ -143,7 +151,10 @@ if [[ "$PREPARE_DATA" == 1 ]]; then
     "$PYTHON" data_process.py --help > "$RUN_DIR/preprocess_cli_help.txt"
     TRAIN_SET="$RUN_DIR/data/npz"
     TRAIN_SET_LIST="$SOURCE/diffusion_planner_training.json"
-    preprocess=("$PYTHON" data_process.py --data_path "$RAW_TRAIN_DIR" --map_path "$MAP_DIR" --save_path "$TRAIN_SET")
+    preprocess=("$PYTHON" data_process.py --data_path "$RAW_TRAIN_DIR" --map_path "$MAP_DIR" --save_path "$TRAIN_SET" --preprocess_workers "$PREPROCESS_WORKERS")
+    if [[ -n "$PREPROCESS_RESUME_DIR" ]]; then
+        preprocess+=(--resume_path "$PREPROCESS_RESUME_DIR")
+    fi
     printf 'cd %q\n' "$SOURCE" > "$RUN_DIR/preprocess_command.sh"
     printf 'PYTHONPATH=%q ' "$PYTHONPATH" >> "$RUN_DIR/preprocess_command.sh"
     printf '%q ' "${preprocess[@]}" >> "$RUN_DIR/preprocess_command.sh"
@@ -151,7 +162,7 @@ if [[ "$PREPARE_DATA" == 1 ]]; then
     printf 'Full nuPlan preprocessing: %s -> %s\n' "$RAW_TRAIN_DIR" "$TRAIN_SET"
     "${preprocess[@]}"
 fi
-sha256sum "$TRAIN_SET_LIST" >> "$RUN_DIR/input_sha256.txt"
+printf 'train_set=%s\ntrain_set_list=%s\n' "$TRAIN_SET" "$TRAIN_SET_LIST" >> "$RUN_DIR/input_paths.txt"
 "$PYTHON" - "$TRAIN_SET_LIST" "$BATCH_SIZE" <<'PY'
 import json
 import sys

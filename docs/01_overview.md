@@ -11,6 +11,6 @@
 
 ## 边界
 
-本仓库不再提供 score wrapper、method factory、辅助 loss、guidance、preflight、proxy workflow、legacy dataset builders 或 reference baseline workflow。模型网络本身在这次精简中没有改变。通用数据、checkpoint 和 runs 路径见[实验与资源](07_experiments.md)；已核对的固定输入、参数、历史结果和当前重跑状态见 [1_全量微调复现记录](experiments/1_全量微调复现.md)。
+本仓库不再提供 score wrapper、method factory、辅助 loss、guidance、preflight、proxy workflow、legacy dataset builders 或 reference baseline workflow。模型网络本身在这次精简中没有改变。通用数据、checkpoint 和 runs 路径见[实验与资源](07_experiments.md)；已核对的固定输入、参数、历史结果和当前重跑状态见 [1_全量微调复现记录](experiments/1_DP全量微调上限参考.md)。
 
 模型、调用结构、数据、训练、评估和开发说明分别见 [04 模型](04_model.md)、[02 架构](02_architecture.md)、[03 数据](03_data_pipeline.md)、[05 训练](05_training.md)、[06 评估](06_evaluation.md)和[08 开发](08_development.md)。

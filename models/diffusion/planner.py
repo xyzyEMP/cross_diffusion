@@ -25,6 +25,16 @@ class Diffusion_Planner(nn.Module):
 
         return encoder_outputs, decoder_outputs
 
+    def sample(self, inputs, initial_noise, with_grad=False):
+        if self.training:
+            raise RuntimeError("Call eval() before sampling")
+        with torch.set_grad_enabled(with_grad):
+            encoder_outputs = self.encoder(inputs)
+            decoder_outputs = self.decoder.decoder(
+                encoder_outputs, inputs, initial_noise=initial_noise, with_grad=with_grad
+            )
+        return decoder_outputs["prediction"]
+
 
 class Diffusion_Planner_Encoder(nn.Module):
     def __init__(self, config):

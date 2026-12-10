@@ -1,0 +1,7 @@
+diffusion_planner_dp:
+  _target_: evaluation.nuplan_planner.NuPlanDPPlanner
+  _convert_: all
+  args_file: ???
+  ckpt_path: ???
+  checkpoint_weights: model
+  device: cuda

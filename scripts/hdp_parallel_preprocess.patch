@@ -1,0 +1,201 @@
+--- a/data_process.py
++++ b/data_process.py
+@@ -41,6 +41,8 @@
+     parser.add_argument('--save_path', default='./cache', type=str, help='path to save processed data')
+     parser.add_argument('--scenarios_per_type', type=int, default=None, help='number of scenarios per type')
+     parser.add_argument('--total_scenarios', type=int, default=None, help='limit total number of scenarios; default is all')
++    parser.add_argument('--preprocess_workers', type=int, default=1, help='feature extraction processes')
++    parser.add_argument('--resume_path', type=str, default=None, help='completed NPZ files from an interrupted preprocessing run')
+     parser.add_argument('--shuffle_scenarios', type=bool, default=True, help='shuffle scenarios')
+ 
+     parser.add_argument('--agent_num', type=int, help='number of agents', default=32)
+@@ -52,9 +54,16 @@
+     parser.add_argument('--route_len', type=int, help='number of route lane point', default=20)
+     parser.add_argument('--route_num', type=int, help='number of route lanes', default=25)
+     args = parser.parse_args()
++    if args.preprocess_workers < 1:
++        parser.error('--preprocess_workers must be positive')
+ 
+     # create save folder
+     os.makedirs(args.save_path, exist_ok=True)
++    from hdp_nuplan.data_process.parallel import parallel_work, reuse_completed
++    completed = reuse_completed(args.resume_path, args.save_path) if args.resume_path else set()
++    with open('preprocess_reused.json', 'w') as f:
++        json.dump(sorted(completed), f)
++    print(f'Reused completed NPZ files: {len(completed)}', flush=True)
+ 
+     sensor_root = None
+     db_files = None
+@@ -74,7 +83,10 @@
+     # process data
+     del worker, builder, scenario_filter
+     processor = DataProcessor(args)
+-    processor.work(scenarios)
++    if args.preprocess_workers == 1:
++        processor.work(scenarios, completed)
++    else:
++        parallel_work(processor, scenarios, args, args.preprocess_workers, completed)
+ 
+     npz_files = [f for f in os.listdir(args.save_path) if f.endswith('.npz')]
+ 
+--- a/hdp_nuplan/data_process/data_processor.py
++++ b/hdp_nuplan/data_process/data_processor.py
+@@ -91,81 +91,86 @@
+         return data
+ 
+     # Use for data preprocess
+-    def work(self, scenarios):
++    def work(self, scenarios, completed=()):
+ 
+         for scenario in tqdm(scenarios):
+-            map_name = scenario._map_name
+-            token = scenario.token
+-            map_api = scenario.map_api
+-
+-            '''
+-            ego & agents past
+-            '''
+-            ego_state = scenario.initial_ego_state
+-            ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
+-            anchor_ego_state = np.array([ego_state.rear_axle.x, ego_state.rear_axle.y, ego_state.rear_axle.heading], dtype=np.float64)
+-            ego_agent_past, time_stamps_past = get_ego_past_array_from_scenario(scenario, self.num_past_poses, self.past_time_horizon)
+-
+-            present_tracked_objects = scenario.initial_tracked_objects.tracked_objects
+-            past_tracked_objects = [
+-                tracked_objects.tracked_objects
+-                for tracked_objects in scenario.get_past_tracked_objects(
+-                    iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses
+-                )
+-            ]
+-            sampled_past_observations = past_tracked_objects + [present_tracked_objects]
+-            neighbor_agents_past, neighbor_agents_types = \
+-                sampled_tracked_objects_to_array_list(sampled_past_observations)
+-            static_objects, static_objects_types = sampled_static_objects_to_array_list(present_tracked_objects)
+-
+-            ego_agent_past, neighbor_agents_past, neighbor_indices, static_objects = \
+-                agent_past_process(ego_agent_past, neighbor_agents_past, neighbor_agents_types, self.num_agents, static_objects, static_objects_types, self.num_static, self.max_ped_bike, anchor_ego_state)
+-            '''
+-            Map
+-            '''
+-            route_roadblock_ids = scenario.get_route_roadblock_ids()
+-            traffic_light_data = list(scenario.get_traffic_light_status_at_iteration(0))
+-
+-            if route_roadblock_ids != ['']:
+-                route_roadblock_ids = route_roadblock_correction(
+-                    ego_state, map_api, route_roadblock_ids
+-                )
+-
+-            coords, traffic_light_data, speed_limit, lane_route = get_neighbor_vector_set_map(
+-                map_api, self._map_features, ego_coords, self._radius, traffic_light_data
++            if completed and f"{scenario._map_name}_{scenario.token}.npz" in completed:
++                continue
++            self.save_to_disk(self._save_dir, self.process_scenario(scenario))
++
++    def process_scenario(self, scenario):
++        map_name = scenario._map_name
++        token = scenario.token
++        map_api = scenario.map_api
++
++        '''
++        ego & agents past
++        '''
++        ego_state = scenario.initial_ego_state
++        ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
++        anchor_ego_state = np.array([ego_state.rear_axle.x, ego_state.rear_axle.y, ego_state.rear_axle.heading], dtype=np.float64)
++        ego_agent_past, time_stamps_past = get_ego_past_array_from_scenario(scenario, self.num_past_poses, self.past_time_horizon)
++
++        present_tracked_objects = scenario.initial_tracked_objects.tracked_objects
++        past_tracked_objects = [
++            tracked_objects.tracked_objects
++            for tracked_objects in scenario.get_past_tracked_objects(
++                iteration=0, time_horizon=self.past_time_horizon, num_samples=self.num_past_poses
+             )
+-
+-            vector_map = map_process(route_roadblock_ids, anchor_ego_state, coords, traffic_light_data, speed_limit, lane_route, self._map_features, self._max_elements, self._max_points)
+-
+-            '''
+-            ego & agents future
+-            '''
+-            ego_agent_future = get_ego_future_array_from_scenario(scenario, ego_state, self.num_future_poses, self.future_time_horizon)
+-
+-            present_tracked_objects = scenario.initial_tracked_objects.tracked_objects
+-            future_tracked_objects = [
+-                tracked_objects.tracked_objects
+-                for tracked_objects in scenario.get_future_tracked_objects(
+-                    iteration=0, time_horizon=self.future_time_horizon, num_samples=self.num_future_poses
+-                )
+-            ]
+-
+-            sampled_future_observations = [present_tracked_objects] + future_tracked_objects
+-            future_tracked_objects_array_list, _ = sampled_tracked_objects_to_array_list(sampled_future_observations)
+-            neighbor_agents_future = agent_future_process(anchor_ego_state, future_tracked_objects_array_list, self.num_agents, neighbor_indices)
+-
+-
+-            '''
+-            ego current
+-            '''
+-            ego_current_state = calculate_additional_ego_states(ego_agent_past, time_stamps_past)
+-
+-            # gather data
+-            data = {"map_name": map_name, "token": token, "ego_current_state": ego_current_state, "ego_agent_future": ego_agent_future,
+-                    "neighbor_agents_past": neighbor_agents_past, "neighbor_agents_future": neighbor_agents_future, "static_objects": static_objects}
+-            data.update(vector_map)
+-
+-            self.save_to_disk(self._save_dir, data)
++        ]
++        sampled_past_observations = past_tracked_objects + [present_tracked_objects]
++        neighbor_agents_past, neighbor_agents_types = \
++            sampled_tracked_objects_to_array_list(sampled_past_observations)
++        static_objects, static_objects_types = sampled_static_objects_to_array_list(present_tracked_objects)
++
++        ego_agent_past, neighbor_agents_past, neighbor_indices, static_objects = \
++            agent_past_process(ego_agent_past, neighbor_agents_past, neighbor_agents_types, self.num_agents, static_objects, static_objects_types, self.num_static, self.max_ped_bike, anchor_ego_state)
++        '''
++        Map
++        '''
++        route_roadblock_ids = scenario.get_route_roadblock_ids()
++        traffic_light_data = list(scenario.get_traffic_light_status_at_iteration(0))
++
++        if route_roadblock_ids != ['']:
++            route_roadblock_ids = route_roadblock_correction(
++                ego_state, map_api, route_roadblock_ids
++            )
++
++        coords, traffic_light_data, speed_limit, lane_route = get_neighbor_vector_set_map(
++            map_api, self._map_features, ego_coords, self._radius, traffic_light_data
++        )
++
++        vector_map = map_process(route_roadblock_ids, anchor_ego_state, coords, traffic_light_data, speed_limit, lane_route, self._map_features, self._max_elements, self._max_points)
++
++        '''
++        ego & agents future
++        '''
++        ego_agent_future = get_ego_future_array_from_scenario(scenario, ego_state, self.num_future_poses, self.future_time_horizon)
++
++        present_tracked_objects = scenario.initial_tracked_objects.tracked_objects
++        future_tracked_objects = [
++            tracked_objects.tracked_objects
++            for tracked_objects in scenario.get_future_tracked_objects(
++                iteration=0, time_horizon=self.future_time_horizon, num_samples=self.num_future_poses
++            )
++        ]
++
++        sampled_future_observations = [present_tracked_objects] + future_tracked_objects
++        future_tracked_objects_array_list, _ = sampled_tracked_objects_to_array_list(sampled_future_observations)
++        neighbor_agents_future = agent_future_process(anchor_ego_state, future_tracked_objects_array_list, self.num_agents, neighbor_indices)
++
++
++        '''
++        ego current
++        '''
++        ego_current_state = calculate_additional_ego_states(ego_agent_past, time_stamps_past)
++
++        # gather data
++        data = {"map_name": map_name, "token": token, "ego_current_state": ego_current_state, "ego_agent_future": ego_agent_future,
++                "neighbor_agents_past": neighbor_agents_past, "neighbor_agents_future": neighbor_agents_future, "static_objects": static_objects}
++        data.update(vector_map)
++
++        return data
+ 
+     def save_to_disk(self, dir, data):
+         np.savez(f"{dir}/{data['map_name']}_{data['token']}.npz", **data)

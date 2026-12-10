@@ -36,17 +36,37 @@ def initialize_hdp_from_dp(model, source_model, checkpoint):
         "unused_source": [key for key in source if key not in loaded],
     }
 
-def loss_step(model,c,x,y,m,amp):
- x={k:v.cuda(non_blocking=True) for k,v in x.items()};x=c.observation_normalizer(x);y=y.cuda();m=m.cuda();B=len(y)
- if c.planner == "hdp":
-  with torch.cuda.amp.autocast(enabled=amp):
-   return hdp_loss(model,c,x,y,m)
- cur=torch.zeros(B,11,1,4,device="cuda");cur[:,0,0]=x["ego_current_state"][:,:4];raw=torch.zeros(B,11,80,4,device="cuda");raw[:,0]=y;target=c.state_normalizer(raw)
- t=torch.rand(B,device="cuda")*.999+.001;mean,std=model.sde.marginal_prob(target,t);std=std.view(B,1,1,1)
+def initialize_prototype_from_dp(model, dp_model):
+    model.encoder.load_state_dict(dp_model.encoder.state_dict(), strict=True)
+    model.decoder.load_state_dict(dp_model.decoder.state_dict(), strict=True)
+    output_projection = model.decoder.decoder.dit.final_layer.proj[-1]
+    torch.nn.init.zeros_(output_projection.weight)
+    torch.nn.init.zeros_(output_projection.bias)
+    return {
+        "copied_dp_parameters": ([f"encoder.{key}" for key in dp_model.encoder.state_dict()]
+                                 + [f"decoder.{key}" for key in dp_model.decoder.state_dict()]),
+        "newly_initialized_parameters": [key for key in model.state_dict()
+                                         if key.startswith(("bank.", "router."))],
+        "reset_velocity_head_parameters": [
+            f"decoder.decoder.dit.final_layer.proj.{len(model.decoder.decoder.dit.final_layer.proj) - 1}.{name}"
+            for name in ("weight", "bias")],
+    }
+
+def dp_loss(model,c,x,y,m,amp=False):
+ B=len(y);P=1+c.predicted_neighbor_num
+ cur=torch.zeros(B,P,1,4,device=y.device);cur[:,0,0]=x["ego_current_state"][:,:4];raw=torch.zeros(B,P,c.future_len,4,device=y.device);raw[:,0]=y;target=c.state_normalizer(raw)
+ t=torch.rand(B,device=y.device)*.999+.001;mean,std=model.sde.marginal_prob(target,t);std=std.view(B,1,1,1)
  inp={**x,"sampled_trajectories":torch.cat([cur,mean+std*torch.randn_like(mean)],2),"diffusion_time":t}
  with torch.cuda.amp.autocast(enabled=amp):
   _,o=model(inp)
   pred=o["score"][:,0,1:];return (((pred-target[:,0]).square().sum(-1))*m).sum()/m.sum().clamp_min(1)
+
+def loss_step(model,c,x,y,m,amp):
+ x={k:v.cuda(non_blocking=True) for k,v in x.items()};x=c.observation_normalizer(x);y=y.cuda();m=m.cuda()
+ if c.planner == "hdp":
+  with torch.cuda.amp.autocast(enabled=amp):
+   return hdp_loss(model,c,x,y,m)
+ return dp_loss(model,c,x,y,m,amp)
 
 def validate(model,c,loader,amp):
  cpu=torch.get_rng_state();gpu=torch.cuda.get_rng_state();torch.manual_seed(20260914);torch.cuda.manual_seed(20260914);was_training=model.training;model.eval();vals=[]

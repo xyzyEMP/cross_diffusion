@@ -31,6 +31,9 @@ class Decoder(nn.Module):
         self._predicted_neighbor_num = config.predicted_neighbor_num
         self._future_len = config.future_len
         self._sde = VPSDE_linear()
+        self._sampling_mode = getattr(config, "dp_sampling_mode", "legacy")
+        if self._sampling_mode not in ("legacy", "dpm", "direct"):
+            raise ValueError("DP sampling mode must be legacy, dpm or direct")
 
         self.dit = DiT(
             sde=self._sde, 
@@ -52,7 +55,7 @@ class Decoder(nn.Module):
     def sde(self):
         return self._sde
     
-    def forward(self, encoder_outputs, inputs):
+    def forward(self, encoder_outputs, inputs, initial_noise=None, with_grad=False):
         """
         Diffusion decoder process.
 
@@ -100,6 +103,8 @@ class Decoder(nn.Module):
         route_lanes = inputs['route_lanes']
 
         if self.training or ("sampled_trajectories" in inputs and "diffusion_time" in inputs):
+            if initial_noise is not None or with_grad:
+                raise ValueError("DP sampling options are unavailable in the supervised branch")
             sampled_trajectories = inputs['sampled_trajectories'].reshape(B, P, -1) # [B, 1 + predicted_neighbor_num, (1 + V_future) * 4]
             diffusion_time = inputs['diffusion_time']
 
@@ -114,12 +119,23 @@ class Decoder(nn.Module):
                 }
         else:
             # [B, 1 + predicted_neighbor_num, (1 + V_future) * 4]
-            xT = torch.cat([current_states[:, :, None], torch.randn(B, P, self._future_len, 4).to(current_states.device) * 0.5], dim=2).reshape(B, P, -1)
+            expected_shape = (B, P, self._future_len, 4)
+            if initial_noise is None:
+                initial_noise = torch.randn(expected_shape).to(current_states.device) * 0.5
+            else:
+                if not isinstance(initial_noise, torch.Tensor):
+                    raise TypeError("initial_noise must be a tensor")
+                if tuple(initial_noise.shape) != expected_shape:
+                    raise ValueError(f"initial_noise must have shape {expected_shape}, got {tuple(initial_noise.shape)}")
+                if initial_noise.device != current_states.device or initial_noise.dtype != current_states.dtype:
+                    raise ValueError("initial_noise must match the conditioning tensor's device and dtype")
+                if not torch.isfinite(initial_noise).all():
+                    raise ValueError("initial_noise must contain only finite values")
+            xT = torch.cat([current_states[:, :, None], initial_noise], dim=2).reshape(B, P, -1)
 
             def initial_state_constraint(xt, t, step):
                 xt = xt.reshape(B, P, -1, 4)
-                xt[:, :, 0, :] = current_states
-                return xt.reshape(B, P, -1)
+                return torch.cat([current_states[:, :, None], xt[:, :, 1:]], dim=2).reshape(B, P, -1)
             
             denoiser = self.dit
             if inputs.get("score_correction_fn") is not None:
@@ -135,6 +151,9 @@ class Decoder(nn.Module):
                         dpm_solver_params={
                             "correcting_xt_fn":initial_state_constraint,
                         },
+                        with_grad=with_grad,
+                        denoise_to_zero=self._sampling_mode == "legacy",
+                        direct_prediction=self._sampling_mode == "direct",
                         model_wrapper_params={
                             "classifier_fn": self._guidance_fn,
                             "classifier_kwargs": {
@@ -209,7 +228,7 @@ class DiT(nn.Module):
     def __init__(self, sde: SDE, route_encoder: nn.Module, depth, output_dim, hidden_dim=192, heads=6, dropout=0.1, mlp_ratio=4.0, model_type="x_start"):
         super().__init__()
         
-        assert model_type in ["score", "x_start"], f"Unknown model type: {model_type}"
+        assert model_type in ["score", "x_start", "velocity"], f"Unknown model type: {model_type}"
         self._model_type = model_type
         self.route_encoder = route_encoder
         self.agent_embedding = nn.Embedding(2, hidden_dim)
@@ -224,7 +243,7 @@ class DiT(nn.Module):
     def model_type(self):
         return self._model_type
 
-    def forward(self, x, t, cross_c, route_lanes, neighbor_current_mask):
+    def forward(self, x, t, cross_c, route_lanes, neighbor_current_mask, route_encoding=None):
         """
         Forward pass of DiT.
         x: (B, P, output_dim)   -> Embedded out of DiT
@@ -239,7 +258,8 @@ class DiT(nn.Module):
         x_embedding = x_embedding[None, :, :].expand(B, -1, -1) # (B, P, D)
         x = x + x_embedding     
 
-        route_encoding = self.route_encoder(route_lanes)
+        if route_encoding is None:
+            route_encoding = self.route_encoder(route_lanes)
         y = route_encoding
         y = y + self.t_embedder(t)      
 
@@ -253,7 +273,7 @@ class DiT(nn.Module):
         
         if self._model_type == "score":
             return x / (self.marginal_prob_std(t)[:, None, None] + 1e-6)
-        elif self._model_type == "x_start":
+        elif self._model_type in ("x_start", "velocity"):
             return x
         else:
             raise ValueError(f"Unknown model type: {self._model_type}")

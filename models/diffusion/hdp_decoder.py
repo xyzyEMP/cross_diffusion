@@ -77,7 +77,7 @@ class HDPDecoder(nn.Module):
     def sde(self):
         return self._sde
 
-    def forward(self, encoder_outputs, inputs):
+    def forward(self, encoder_outputs, inputs, initial_noise=None, with_grad=False):
         if inputs.get("score_correction_fn") is not None:
             raise ValueError("HDP decoder does not support DP score corrections")
         context = encoder_outputs["encoding"]
@@ -87,10 +87,24 @@ class HDPDecoder(nn.Module):
             "ego_current_states": inputs["ego_current_state"][:, 4:6],
         }
         if self.training or ("sampled_trajectories" in inputs and "diffusion_time" in inputs):
+            if initial_noise is not None or with_grad:
+                raise ValueError("HDP sampling options are unavailable in the supervised branch")
             return {"score": self.dit(inputs["sampled_trajectories"], inputs["diffusion_time"], **conditions)}
-        xT = torch.randn(context.shape[0], self._future_len, 4, device=context.device) * 0.1
+        expected_shape = (context.shape[0], self._future_len, 4)
+        if initial_noise is None:
+            xT = torch.randn(expected_shape, device=context.device) * 0.1
+        else:
+            if not isinstance(initial_noise, torch.Tensor):
+                raise TypeError("initial_noise must be a tensor")
+            if tuple(initial_noise.shape) != expected_shape:
+                raise ValueError(f"initial_noise must have shape {expected_shape}, got {tuple(initial_noise.shape)}")
+            if initial_noise.device != context.device or initial_noise.dtype != context.dtype:
+                raise ValueError("initial_noise must match the conditioning tensor's device and dtype")
+            if not torch.isfinite(initial_noise).all():
+                raise ValueError("initial_noise must contain only finite values")
+            xT = initial_noise
         x0 = dpm_sampler(self.dit, xT, other_model_params=conditions,
-                         dpm_solver_params={}, model_wrapper_params={})
+                         dpm_solver_params={}, model_wrapper_params={}, with_grad=with_grad)
         increments = self._state_normalizer.inverse(x0)
         trajectory = torch.cat([increments[..., :2].cumsum(dim=-2), increments[..., 2:]], dim=-1)
         # Preserve the existing evaluation API's ego-agent axis.
