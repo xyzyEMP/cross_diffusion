@@ -55,14 +55,20 @@ else
     printf 'No git metadata; CODE_COMMIT=%s\n' "$commit" > "$run/git_status.txt"
 fi
 mkdir -p "$run/source" "$run/train" "$run/eval" "$run/open_loop"
-for dir in models engine datasets evaluation scripts utils; do
-    [[ -d $repo/$dir ]] || { echo "Missing source directory: $repo/$dir" >&2; exit 1; }
-    while IFS= read -r -d '' file; do
-        rel=${file#"$repo/"}
-        mkdir -p "$run/source/$(dirname -- "$rel")"
-        cp "$file" "$run/source/$rel"
-    done < <(rg --files -g '*.py' "$repo/$dir" -0)
-done
+"$py" - "$repo" "$run/source" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+root, snapshot = map(Path, sys.argv[1:])
+for name in ("models", "engine", "datasets", "evaluation", "scripts", "utils"):
+    folder = root / name
+    if not folder.is_dir():
+        raise FileNotFoundError(folder)
+    for source in folder.rglob("*.py"):
+        target = snapshot / source.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+PY
 cp "${BASH_SOURCE[0]}" "$run/run_dp_5shot_one_step_8gpu.sh"
 cd "$run/source"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
