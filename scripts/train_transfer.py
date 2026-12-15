@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import timedelta
 import json
 import math
@@ -205,7 +206,7 @@ class DistributedTransferLoss(torch.nn.Module):
 def main():
     from models.diffusion.planner import Diffusion_Planner
     from models.diffusion.prototype_flow import PrototypeFlowPlanner
-    from scripts.evaluate_transfer import load_native_tasks, validate_native_map
+    from scripts.evaluate_transfer import load_native_tasks, validate_native_map, TASK_COUNTS
     from evaluation.native_navigation import NavigationMap
     from utils.config import Config
 
@@ -225,15 +226,21 @@ def main():
     parser.add_argument("--joint-backbone", action="store_true",
                         help="Fit the bank, scene encoder and DiT (including route encoder) in pretrained flow joint")
     parser.add_argument("--resume", action="store_true", help="Restore AdamW and completed epochs from --checkpoint")
-    parser.add_argument("--val-navigation-manifest", required=True)
-    parser.add_argument("--scenario-root", required=True)
-    parser.add_argument("--map-root", required=True)
+    parser.add_argument("--reset-resume-rng", action="store_true",
+                        help="Explicitly reset training noise RNG when an old resume checkpoint has no RNG states")
+    parser.add_argument("--validation-mode", choices=("navigation", "open_loop"), default="navigation")
+    parser.add_argument("--val-navigation-manifest")
+    parser.add_argument("--scenario-root")
+    parser.add_argument("--map-root")
+    parser.add_argument("--val-data-root")
+    parser.add_argument("--val-manifest")
+    parser.add_argument("--val-task-manifest")
     parser.add_argument("--output", required=True)
     parser.add_argument("--code-commit", help="Source checkout commit when deploying without Git metadata")
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--max-epochs", type=int)
     parser.add_argument("--min-epochs", type=int, default=30)
-    parser.add_argument("--navigation-every-epochs", type=int, default=5)
+    parser.add_argument("--navigation-every-epochs", "--validation-every-epochs", type=int, default=5)
     parser.add_argument("--early-stop-patience", type=int, default=8)
     parser.add_argument("--no-early-stop", action="store_true")
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -243,6 +250,18 @@ def main():
     parser.add_argument("--alignment-weight", type=float, default=1.)
     add_inversion_arguments(parser)
     args = parser.parse_args()
+    open_loop = args.validation_mode == "open_loop"
+    if open_loop:
+        if not all((args.val_data_root, args.val_manifest, args.val_task_manifest)):
+            parser.error("Open-loop validation requires its NPZ root, NPZ manifest and frozen task manifest")
+        if any((args.val_navigation_manifest, args.scenario_root, args.map_root)):
+            parser.error("Open-loop validation does not use navigation inputs")
+    elif not all((args.val_navigation_manifest, args.scenario_root, args.map_root)):
+        parser.error("Navigation validation requires its task manifest, scenario root and map root")
+    elif any((args.val_data_root, args.val_manifest, args.val_task_manifest)):
+        parser.error("NPZ validation inputs require --validation-mode open_loop")
+    if args.reset_resume_rng and not (args.resume and open_loop):
+        parser.error("--reset-resume-rng requires open-loop training with --resume")
     input_args = json.loads(Path(args.args).read_text())
     model_args = input_args
     if args.prototype_from_dp:
@@ -252,14 +271,19 @@ def main():
         model_args = {**input_args, "planner": "prototype_flow", "diffusion_model_type": "velocity",
                       "prototype_count": 32, "prototype_dim": 16, "prototype_sigma": 0.1, "flow_steps": 10}
     planner = model_args.get("planner", "dp")
+    if open_loop and (planner != "dp" or args.method not in ("fft", "joint")):
+        parser.error("Open-loop transfer selection requires DP FFT or joint")
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     primary = rank == 0
     if world_size > 1:
-        if planner != "dp" or args.method not in ("fft", "joint") or args.resume:
-            parser.error("DDP transfer supports fresh DP FFT/joint training only")
+        if planner != "dp" or args.method not in ("fft", "joint") or (args.resume and not open_loop):
+            parser.error("DDP transfer supports DP FFT/joint; resume requires open-loop selection")
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-        dist.init_process_group("nccl", timeout=timedelta(hours=4))
+        if open_loop:
+            dist.init_process_group("nccl")
+        else:
+            dist.init_process_group("nccl", timeout=timedelta(hours=4))
     if args.sampling_mode is not None:
         if planner != "dp" or args.method not in ("fft", "joint"):
             parser.error("--sampling-mode requires DP FFT or joint")
@@ -310,9 +334,23 @@ def main():
     else:
         dataset = PairedTransferDataset(args.cache, args.pairs, config)
         reviewed_pairs = dataset.pairs
-    records = load_native_tasks(args.val_navigation_manifest, args.scenario_root, "val")
-    navigation = NavigationMap(args.map_root)
-    validate_native_map(navigation)
+    if open_loop:
+        from datasets.nuplan_prototype import NuPlanPrototypeDataset
+        from scripts.evaluate_open_loop import evaluate_open_loop_model, load_open_loop_tasks
+        from scripts.train_dp_prototype import OpenLoopSelection, VALIDATION_SELECTION
+
+        records = [json.loads(line) for line in Path(args.val_task_manifest).read_text().splitlines()
+                   if line.strip()]
+        if Counter(row["scenario_id"] for row in records) != Counter(TASK_COUNTS["val"]):
+            raise ValueError("Manifest does not contain the frozen validation task population")
+        if primary:
+            validation_dataset = NuPlanPrototypeDataset(args.val_data_root, args.val_manifest, config)
+            validation_indices, validation_identities = load_open_loop_tasks(
+                validation_dataset, records, require_complete=True)
+    else:
+        records = load_native_tasks(args.val_navigation_manifest, args.scenario_root, "val")
+        navigation = NavigationMap(args.map_root)
+        validate_native_map(navigation)
     torch.manual_seed(args.seed + rank)
     torch.cuda.manual_seed_all(args.seed + rank)
     initialization = {}
@@ -351,18 +389,43 @@ def main():
     optimizer = torch.optim.AdamW(trainable, lr=args.learning_rate, weight_decay=1e-4)
     start_epoch, updates = 0, 0
     baseline_path = None
+    resume_rng_states = None
     if args.resume:
         if checkpoint.get("world_size", 1) != world_size:
             parser.error("Resuming training requires the original world size")
-        start_epoch, updates = restore_training_state(
-            optimizer, checkpoint, args.method, args.max_epochs, args.learning_rate)
-        baseline_path = Path(args.checkpoint).parent / f"validation_epoch_{start_epoch}.json"
-        baseline_rows = json.loads(baseline_path.read_text())
-        validate_navigation_rows(baseline_rows, records, [11, 23, 47])
+        if open_loop:
+            previous_run = json.loads((Path(args.checkpoint).parent / "run.json").read_text())
+            for key in ("method", "seed", "max_epochs", "min_epochs", "navigation_every_epochs",
+                        "early_stop_patience", "learning_rate", "min_learning_rate", "cache", "pairs"):
+                if previous_run[key] != getattr(args, key):
+                    raise ValueError(f"Resume training argument differs from the original run: {key}")
+            start_epoch, updates = checkpoint["epoch"], checkpoint["target_updates"]
+            if (checkpoint["method"] != args.method or type(start_epoch) is not int
+                    or not 0 <= start_epoch < args.max_epochs
+                    or updates != start_epoch * math.ceil(len(dataset.support_ids) / world_size)):
+                raise ValueError("Resume checkpoint is not a complete epoch of this training protocol")
+            resume_rng_states = checkpoint.get("rng_states")
+            if resume_rng_states is None and not args.reset_resume_rng:
+                raise ValueError("Checkpoint has no RNG states; --reset-resume-rng requires explicit acceptance")
+            if resume_rng_states is not None and (args.reset_resume_rng or len(resume_rng_states) != world_size):
+                raise ValueError("Saved RNG states must be restored for every original rank")
+        else:
+            start_epoch, updates = restore_training_state(
+                optimizer, checkpoint, args.method, args.max_epochs, args.learning_rate)
+            baseline_path = Path(args.checkpoint).parent / f"validation_epoch_{start_epoch}.json"
+            baseline_rows = json.loads(baseline_path.read_text())
+            validate_navigation_rows(baseline_rows, records, [11, 23, 47])
     start_updates = updates
-    del checkpoint
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, args.max_epochs - start_epoch, eta_min=args.min_learning_rate)
+        optimizer, args.max_epochs if open_loop else args.max_epochs - start_epoch, eta_min=args.min_learning_rate)
+    if args.resume and open_loop:
+        saved_scheduler = checkpoint["scheduler"]
+        if (saved_scheduler["T_max"] != args.max_epochs or saved_scheduler["eta_min"] != args.min_learning_rate
+                or saved_scheduler["last_epoch"] != start_epoch):
+            raise ValueError("Resume scheduler differs from the original cosine schedule")
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scheduler.load_state_dict(saved_scheduler)
+    del checkpoint
     pair_rng = random.Random(args.seed)
     sampling_rng = torch.Generator(device="cuda").manual_seed(args.seed + rank)
     training_loss = None
@@ -371,7 +434,42 @@ def main():
             DistributedTransferLoss(model, config, dataset, args.method, sampling_rng, world_size),
             device_ids=[torch.cuda.current_device()], broadcast_buffers=False, find_unused_parameters=True)
     inversion = inversion_options(args) if center_training else None
-    selection = SPLSelection(args.min_epochs, args.early_stop_patience)
+    if args.resume and open_loop:
+        if resume_rng_states is not None:
+            state = resume_rng_states[rank]
+            torch.set_rng_state(state["torch"])
+            torch.cuda.set_rng_state(state["cuda"])
+            pair_rng.setstate(state["pair_rng"])
+            sampling_rng.set_state(state["sampling_rng"])
+        else:
+            sampled_ids = []
+            for _ in range(start_epoch):
+                sampled_ids.extend(pair["record_id"] for pair in dataset.sample_epoch(pair_rng))
+            previous_metrics = json.loads((Path(args.checkpoint).parent / "metrics.json").read_text())
+            prior_ids = previous_metrics["sampled_pair_ids"]
+            if prior_ids != sampled_ids[:len(prior_ids)]:
+                raise ValueError("Replayed resume pair order differs from the saved training history")
+    selection = (OpenLoopSelection if open_loop else SPLSelection)(args.min_epochs, args.early_stop_patience)
+    metric_key = "score" if open_loop else "spl"
+    history_key = "validation_history" if open_loop else "navigation_history"
+    best_name = "validation_best.pt" if open_loop else "navigation_best.pt"
+    metric_name = "validation_metrics" if open_loop else "navigation_metrics"
+    selection_rule = VALIDATION_SELECTION if open_loop else "highest_target_task_spl_then_earliest_epoch"
+    patience_reason = "validation_patience" if open_loop else "navigation_patience"
+
+    def validate():
+        if not open_loop:
+            return strict_navigation_validate(model, config, records, [11, 23, 47], navigation)
+        rows, metrics = None, None
+        if primary:
+            rows, summary, _ = evaluate_open_loop_model(
+                model, config, validation_dataset, validation_indices, validation_identities)
+            metrics = summary["all_valid_horizons"]
+        if world_size > 1:
+            shared = [metrics]
+            dist.broadcast_object_list(shared, src=0)
+            metrics = shared[0]
+        return rows, metrics
     output = Path(args.output)
     if primary:
         output.mkdir(parents=True, exist_ok=False)
@@ -380,13 +478,18 @@ def main():
         publish({**vars(args), "support_ids": list(dataset.support_ids), "reviewed_pairs": len(reviewed_pairs),
                  "sampling_mode": model_args.get("dp_sampling_mode", "legacy") if planner == "dp" else None,
                  "source_samples": len({p['car_sample_id'] for p in reviewed_pairs}),
-                 "validation_tasks": len(records), "precision": "fp32", "inference_seeds": [11, 23, 47],
+                 "validation_tasks": len(records), "precision": "fp32",
+                 "inference_seeds": [10000] if open_loop else [11, 23, 47],
+                 "validation_selection": selection_rule,
+                 "validation_history_start_epoch": start_epoch,
                  "world_size": world_size, "global_dog_batch": world_size,
                  "updates_per_epoch": math.ceil(len(dataset.support_ids) / world_size),
                  "rank_seed_rule": "seed + rank", "pair_order_seed": args.seed,
                  "start_epoch": start_epoch, "start_updates": updates,
                  "resume_validation": str(baseline_path) if baseline_path is not None else None,
-                 "random_state_initialization": "reset_from_seed",
+                 "random_state_initialization": ("restored_per_rank" if resume_rng_states is not None
+                                                  else "pair_order_replayed_noise_reset_from_seed"
+                                                  if args.resume and open_loop else "reset_from_seed"),
                  **initialization,
                  **({"trainable_parameters": [n for n, p in model.named_parameters() if p.requires_grad]}
                     if center_training else {})},
@@ -395,24 +498,30 @@ def main():
         dist.barrier()
     history, navigation_history, pair_history = [], [], []
     if args.resume:
-        metrics = aggregate(baseline_rows)
-        selection.update(start_epoch, float(metrics["spl"]))
+        if open_loop:
+            rows, metrics = validate()
+            if primary:
+                publish(rows, output / f"validation_epoch_{start_epoch}.json", is_json=True)
+        else:
+            metrics = aggregate(baseline_rows)
+        selection.update(start_epoch, float(metrics[metric_key]))
         navigation_history.append({"epoch": start_epoch, "target_updates": updates, **metrics})
-        publish({"epoch": start_epoch, "metrics": metrics, "validation_source": str(baseline_path)},
-                output / "resume_validation.json", is_json=True)
-        publish({"model": model.state_dict(), "model_args": model_args, "epoch": start_epoch,
-                 "target_updates": updates, "method": args.method, "navigation_metrics": metrics,
-                 **({"prototype_center_updates": previous_center_updates} if planner == "prototype_flow" else {}),
-                 **({"prototype_training_init": "direct_dp_ema"} if direct_training else {}),
-                 **({"joint_backbone": True} if args.joint_backbone else {}),
-                 "selection": "highest_target_task_spl_then_earliest_epoch"},
-                output / "navigation_best.pt")
+        if primary:
+            publish({"epoch": start_epoch, "metrics": metrics, "validation_source":
+                     args.val_task_manifest if open_loop else str(baseline_path)},
+                    output / "resume_validation.json", is_json=True)
+            publish({"model": model.state_dict(), "model_args": model_args, "epoch": start_epoch,
+                     "world_size": world_size, "target_updates": updates, "method": args.method, metric_name: metrics,
+                     **({"prototype_center_updates": previous_center_updates} if planner == "prototype_flow" else {}),
+                     **({"prototype_training_init": "direct_dp_ema"} if direct_training else {}),
+                     **({"joint_backbone": True} if args.joint_backbone else {}),
+                     "selection": selection_rule}, output / best_name)
     else:
         if direct_training:
             publish({"status": "epoch0_navigation", "epoch": 0, "target_updates": 0,
                      "validation_tasks": len(records), "inference_seeds": [11, 23, 47]},
                     output / "metrics.json", is_json=True)
-        rows, metrics = strict_navigation_validate(model, config, records, [11, 23, 47], navigation)
+        rows, metrics = validate()
         if primary:
             publish({"epoch": 0, "metrics": metrics, "rollouts": rows}, output / "zero_shot.json", is_json=True)
     stop_reason = "max_epochs"
@@ -460,31 +569,40 @@ def main():
                       "epoch": epoch, "target_updates": updates, "method": args.method,
                       "world_size": world_size,
                       "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), **prototype_metadata}
+        if open_loop:
+            state = {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(),
+                     "pair_rng": pair_rng.getstate(), "sampling_rng": sampling_rng.get_state()}
+            rng_states = [None] * world_size
+            if world_size > 1:
+                dist.all_gather_object(rng_states, state)
+            else:
+                rng_states[0] = state
+            checkpoint["rng_states"] = rng_states
         if primary:
             publish(checkpoint, output / "last.pt")
         if epoch % args.navigation_every_epochs == 0:
-            rows, metrics = strict_navigation_validate(model, config, records, [11, 23, 47], navigation)
-            improved, stop = selection.update(epoch, float(metrics["spl"]))
+            rows, metrics = validate()
+            improved, stop = selection.update(epoch, float(metrics[metric_key]))
             navigation_history.append({"epoch": epoch, "target_updates": updates, **metrics})
             if primary:
                 publish(rows, output / f"validation_epoch_{epoch}.json", is_json=True)
             if improved and primary:
                 publish({"model": model.state_dict(), "model_args": model_args, "epoch": epoch,
                          "world_size": world_size,
-                         "target_updates": updates, "method": args.method, "navigation_metrics": metrics,
+                         "target_updates": updates, "method": args.method, metric_name: metrics,
                          **prototype_metadata,
-                         "selection": "highest_target_task_spl_then_earliest_epoch"},
-                        output / "navigation_best.pt")
+                         "selection": selection_rule}, output / best_name)
             if stop and not args.no_early_stop:
-                stop_reason = "navigation_patience"
+                stop_reason = patience_reason
         if primary:
             publish({"method": args.method, "epoch": epoch, "target_updates": updates,
-                     "best": selection.best, "stale_navigation_checks": selection.stale,
-                     "loss_history": history, "navigation_history": navigation_history,
+                     "best": selection.best,
+                     "stale_validation_checks" if open_loop else "stale_navigation_checks": selection.stale,
+                     "loss_history": history, history_key: navigation_history,
                      "sampled_pair_ids": pair_history, "stop_reason": stop_reason},
                     output / "metrics.json", is_json=True)
             print(json.dumps({"epoch": epoch, "updates": updates, "best": selection.best}), flush=True)
-        if stop_reason == "navigation_patience":
+        if stop_reason == patience_reason:
             break
     if primary:
         result = json.loads((output / "metrics.json").read_text())

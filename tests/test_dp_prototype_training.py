@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from engine.dp_prototype_training import (
     PairedTrainingLoss, backward_templates, combine_pair_errors, paired_router_loss, pair_errors,
 )
-from scripts.train_dp_prototype import replay_training_rng
+from scripts.train_dp_prototype import OpenLoopSelection, replay_training_rng
 
 
 class ToyDPPrototype(torch.nn.Module):
@@ -58,6 +58,43 @@ class ToyDPPrototype(torch.nn.Module):
 
 
 class DPPrototypeTrainingTests(unittest.TestCase):
+    def test_open_loop_selection_uses_mean_ade_fde_score(self):
+        selector = OpenLoopSelection(min_epochs=1, patience=8)
+        validation_metrics = [
+            {"epoch": 1, "ade": 1., "fde": 8.},
+            {"epoch": 2, "ade": 8., "fde": 1.},
+            {"epoch": 3, "ade": 4., "fde": 4.},
+        ]
+        updates = [selector.update(row["epoch"], (row["ade"] + row["fde"]) / 2)
+                   for row in validation_metrics]
+
+        self.assertEqual(updates[-1], (True, False))
+        self.assertEqual(selector.best, {"epoch": 3, "score": 4.})
+
+    def test_open_loop_selection_tie_keeps_earliest_epoch(self):
+        selector = OpenLoopSelection(min_epochs=1, patience=2)
+        self.assertEqual(selector.update(1, 0.5), (True, False))
+        self.assertEqual(selector.update(2, 0.5), (False, False))
+        self.assertEqual(selector.best, {"epoch": 1, "score": 0.5})
+
+    def test_open_loop_selection_min_epochs_patience_and_improvement_reset(self):
+        selector = OpenLoopSelection(min_epochs=3, patience=2)
+        self.assertEqual(selector.update(1, 1.), (True, False))
+        self.assertEqual(selector.update(2, 1.1), (False, False))
+        self.assertEqual(selector.stale, 0)
+        self.assertEqual(selector.update(3, 1.2), (False, False))
+        self.assertEqual(selector.stale, 1)
+        self.assertEqual(selector.update(4, 0.9), (True, False))
+        self.assertEqual(selector.stale, 0)
+        self.assertEqual(selector.update(5, 1.), (False, False))
+        self.assertEqual(selector.update(6, 1.1), (False, True))
+        self.assertEqual(selector.best, {"epoch": 4, "score": 0.9})
+
+    def test_open_loop_selection_rejects_nonfinite_or_negative_score(self):
+        for score in (float("nan"), float("inf"), float("-inf"), -0.1):
+            with self.subTest(score=score), self.assertRaises(ValueError):
+                OpenLoopSelection().update(1, score)
+
     def test_resume_replays_shuffle_and_noise_streams_and_rejects_changed_order(self):
         dataset = types.SimpleNamespace(
             support_ids=[11, 22],

@@ -32,8 +32,79 @@ def trajectory_errors(prediction_xy, target_xy, valid_mask):
 def summarize_rows(rows):
     if not rows:
         raise ValueError("Cannot summarize an empty evaluation")
-    return {"count": len(rows), "ade_m": float(np.mean([row["ade_m"] for row in rows])),
-            "fde_m": float(np.mean([row["fde_m"] for row in rows]))}
+    ade = float(np.mean([row["ade_m"] for row in rows]))
+    fde = float(np.mean([row["fde_m"] for row in rows]))
+    return {"count": len(rows), "ade_m": ade, "fde_m": fde, "score": (ade + fde) / 2}
+
+
+def load_open_loop_tasks(dataset, task_manifest, require_complete=False):
+    indices = {row["sample_id"]: index for index, row in enumerate(task_manifest)}
+    if len(indices) != len(task_manifest):
+        raise ValueError("Duplicate task IDs in the frozen task manifest")
+    identities = [Path(entry.decode()).name.removeprefix("ModularNeighborhood_").removesuffix(".npz")
+                  for entry in dataset.files]
+    if len(set(identities)) != len(identities) or not set(identities).issubset(indices):
+        raise ValueError("NPZ identities must be unique and belong to the frozen task manifest")
+    missing = set(indices) - set(identities)
+    if require_complete and missing:
+        raise ValueError(f"Open-loop dataset is missing task IDs: {sorted(missing)}")
+    return indices, identities
+
+
+def evaluate_open_loop_model(model, config, dataset, indices, identities, output=None):
+    if any(parameter.is_floating_point() and parameter.dtype != torch.float32
+           for parameter in model.parameters()):
+        raise ValueError("Open-loop evaluation requires FP32 model parameters")
+    device = next(model.parameters()).device
+    cuda_device = (device.index if device.index is not None else torch.cuda.current_device()) \
+        if device.type == "cuda" else None
+    was_training = model.training
+    python_rng = random.getstate()
+    numpy_rng = np.random.get_state()
+    rows, predictions, targets, masks = [], [], [], []
+    started = time.perf_counter()
+    try:
+        with torch.random.fork_rng(devices=[] if cuda_device is None else [cuda_device]):
+            model.eval()
+            for index in range(len(dataset)):
+                inputs, target, mask, npz_identity = dataset[index]
+                sample_id = identities[index]
+                seed = 10000 + indices[sample_id] * 100
+                torch.default_generator.manual_seed(seed)
+                np.random.seed(seed)
+                random.seed(seed)
+                if cuda_device is not None:
+                    with torch.cuda.device(cuda_device):
+                        torch.cuda.manual_seed(seed)
+                inputs = config.observation_normalizer({key: value.unsqueeze(0).to(device)
+                                                        for key, value in inputs.items()})
+                with torch.no_grad():
+                    _, result = model(inputs)
+                prediction = result["prediction"][0, 0, :, :2].detach().cpu().numpy()
+                truth, valid = target[:, :2].numpy(), mask.numpy()
+                row = {"sample_id": sample_id, "npz": npz_identity,
+                       "original_task_index": indices[sample_id], "seed": seed,
+                       **trajectory_errors(prediction, truth, valid)}
+                rows.append(row)
+                predictions.append(prediction)
+                targets.append(truth)
+                masks.append(valid)
+                if output is not None and ((index + 1) % 50 == 0 or index + 1 == len(dataset)):
+                    progress = {"completed": index + 1, "total": len(dataset),
+                                "elapsed_s": time.perf_counter() - started}
+                    publish(progress, Path(output) / "progress.json", is_json=True)
+                    print(json.dumps(progress), flush=True)
+        summary = {"all_valid_horizons": summarize_rows(rows),
+                   "valid_frame_counts": dict(sorted(Counter(row["valid_frames"] for row in rows).items())),
+                   "valid_frame_total": sum(row["valid_frames"] for row in rows),
+                   "elapsed_s": time.perf_counter() - started}
+        arrays = {"prediction": np.stack(predictions), "target": np.stack(targets),
+                  "mask": np.stack(masks), "sample_id": np.asarray(identities)}
+        return rows, summary, arrays
+    finally:
+        model.train(was_training)
+        random.setstate(python_rng)
+        np.random.set_state(numpy_rng)
 
 
 def main():
@@ -46,6 +117,8 @@ def main():
     parser.add_argument("--test-manifest", required=True, help="Original frozen navigation tasks, in their original order")
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--prototype-domain", choices=("car", "dog"),
+                        help="Override the domain adapter for a paired_shape checkpoint")
     parser.add_argument("--sampling-mode", choices=("dpm", "direct", "legacy"),
                         help="Override checkpoint sampling: dpm=10 calls, direct=1, legacy=10+1")
     args = parser.parse_args()
@@ -56,24 +129,21 @@ def main():
     if args.sampling_mode is not None:
         config.dp_sampling_mode = args.sampling_mode
     if config.planner not in ("dp", "dp_prototype"):
-        parser.error("This evaluator supports DP and DP noise-template prototypes")
+        parser.error("This evaluator supports DP and DP prototypes")
     dataset = NuPlanPrototypeDataset(args.data_root, args.manifest, config)
     tasks = [json.loads(line) for line in Path(args.test_manifest).read_text().splitlines() if line.strip()]
-    indices = {row["sample_id"]: index for index, row in enumerate(tasks)}
-    if len(indices) != len(tasks):
-        raise ValueError("Duplicate task IDs in the frozen test manifest")
-    identities = [Path(entry.decode()).name.removeprefix("ModularNeighborhood_").removesuffix(".npz")
-                  for entry in dataset.files]
-    if len(set(identities)) != len(identities) or not set(identities).issubset(indices):
-        raise ValueError("NPZ identities must be unique and belong to the original test tasks")
+    indices, identities = load_open_loop_tasks(dataset, tasks)
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     metadata = torch.load(args.checkpoint, map_location="cpu")
     checkpoint_epoch = metadata.get("epoch")
     del metadata
-    model = load_navigation_planner(config, model_args, args.checkpoint, args.checkpoint_weights)
-    if any(parameter.is_floating_point() and parameter.dtype != torch.float32 for parameter in model.parameters()):
-        raise ValueError("Open-loop evaluation requires FP32 model parameters")
+    model = load_navigation_planner(config, model_args, args.checkpoint, args.checkpoint_weights,
+                                    prototype_domain=args.prototype_domain)
+    if getattr(model, "prototype_mode", None) == "paired_shape":
+        args.prototype_domain = model.prototype_domain
+    else:
+        del args.prototype_domain
     record = {**vars(args), "status": "running", "planner": config.planner,
               "sampling_mode": getattr(config, "dp_sampling_mode", "legacy"),
               "checkpoint_epoch": checkpoint_epoch, "model_args": model_args,
@@ -85,43 +155,9 @@ def main():
               "fde_definition": "last valid frame of each window",
               "source": str(Path(__file__).resolve().parents[1])}
     publish(record, output / "run.json", is_json=True)
-    rows, predictions, targets, masks = [], [], [], []
-    started = time.perf_counter()
-    for index in range(len(dataset)):
-        inputs, target, mask, identity = dataset[index]
-        sample_id = identities[index]
-        seed = 10000 + indices[sample_id] * 100
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        random.seed(seed)
-        if args.device == "cuda":
-            torch.cuda.manual_seed_all(seed)
-        inputs = config.observation_normalizer({key: value.unsqueeze(0).to(args.device)
-                                                for key, value in inputs.items()})
-        with torch.no_grad():
-            _, result = model(inputs)
-        prediction = result["prediction"][0, 0, :, :2].detach().cpu().numpy()
-        truth, valid = target[:, :2].numpy(), mask.numpy()
-        row = {"sample_id": sample_id, "npz": identity, "original_task_index": indices[sample_id],
-               "seed": seed, **trajectory_errors(prediction, truth, valid)}
-        rows.append(row)
-        predictions.append(prediction)
-        targets.append(truth)
-        masks.append(valid)
-        if (index + 1) % 50 == 0 or index + 1 == len(dataset):
-            progress = {"completed": index + 1, "total": len(dataset),
-                        "elapsed_s": time.perf_counter() - started}
-            publish(progress, output / "progress.json", is_json=True)
-            print(json.dumps(progress), flush=True)
-    np.savez_compressed(output / "predictions.npz", prediction=np.stack(predictions),
-                        target=np.stack(targets), mask=np.stack(masks), sample_id=np.asarray(identities))
+    rows, summary, arrays = evaluate_open_loop_model(model, config, dataset, indices, identities, output)
+    np.savez_compressed(output / "predictions.npz", **arrays)
     publish(rows, output / "per_sample.json", is_json=True)
-    full_rows = [row for row in rows if row["valid_frames"] == 80]
-    summary = {"all_valid_horizons": summarize_rows(rows),
-               "full_80_frames": summarize_rows(full_rows),
-               "valid_frame_counts": dict(sorted(Counter(row["valid_frames"] for row in rows).items())),
-               "valid_frame_total": sum(row["valid_frames"] for row in rows),
-               "elapsed_s": time.perf_counter() - started}
     publish(summary, output / "summary.json", is_json=True)
     record["status"] = "complete"
     publish(record, output / "run.json", is_json=True)

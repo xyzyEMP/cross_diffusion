@@ -64,6 +64,31 @@ def corridor_inputs(point_position, point_vector, config):
     }
 
 
+def corridor_goal(route_lanes):
+    """Local XY at 8 m along an ordered head-tartan corridor, or its endpoint."""
+    return corridor_points(route_lanes, 1)[:, 0]
+
+
+def corridor_points(route_lanes, num_points):
+    """Equal arc-length samples on the first 8 m of an ordered corridor."""
+    if type(num_points) is not int or num_points < 1:
+        raise ValueError("num_points must be a positive integer")
+    segments = route_lanes.flatten(1, 2)
+    vectors = segments[..., 2:4]
+    lengths = vectors.norm(dim=-1)
+    arc = lengths.cumsum(-1)
+    valid = lengths > 0
+    if not torch.isfinite(segments[..., :4]).all() or not valid.any(-1).all():
+        raise ValueError("Goal scoring requires a finite, nonempty navigation corridor")
+    distance = arc.masked_fill(~valid, 0.).amax(-1).clamp(max=8.)
+    phase = torch.arange(1, num_points + 1, device=arc.device, dtype=arc.dtype) / num_points
+    query = distance[:, None] * phase
+    index = (valid[:, None] & (arc[:, None] >= query[..., None])).long().argmax(-1)
+    batch = torch.arange(len(arc), device=arc.device)[:, None]
+    fraction = 1. - (arc[batch, index] - query) / lengths[batch, index]
+    return segments[batch, index, :2] + fraction[..., None] * vectors[batch, index]
+
+
 def convert_npz_arrays(arrays, config, sample_id, support_horizon=None):
     """Convert one head-tartan corridor cache row to raw HDP features."""
     inputs = corridor_inputs(arrays["map.point_position"], arrays["map.point_vector"], config)

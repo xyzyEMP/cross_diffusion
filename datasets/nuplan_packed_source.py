@@ -81,6 +81,7 @@ class PackedNuPlanSource:
             raise ValueError(f"Selected source window is missing from pack indexes: {missing}")
         self._fds = OrderedDict()
         self._fd_pid = os.getpid()
+        self.keep_shards_open = False
 
     def _resolve_file(self, value, label):
         if not isinstance(value, str) or not value or "\\" in value:
@@ -99,12 +100,15 @@ class PackedNuPlanSource:
         state["_fd_pid"] = None
         return state
 
+    def close(self):
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
+
     def read(self, row):
         pid = os.getpid()
         if pid != self._fd_pid:
-            for fd in self._fds.values():
-                os.close(fd)
-            self._fds.clear()
+            self.close()
             self._fd_pid = pid
         shard = int(self.shard_ids[row])
         if shard < 0:
@@ -114,7 +118,7 @@ class PackedNuPlanSource:
         if fd is None:
             fd = os.open(path, os.O_RDONLY)
         self._fds[path] = fd
-        if len(self._fds) > 8:
+        if not self.keep_shards_open and len(self._fds) > 8:
             _, old_fd = self._fds.popitem(last=False)
             os.close(old_fd)
 

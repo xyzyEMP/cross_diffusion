@@ -15,6 +15,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from datasets.nuplan_prototype import NuPlanPrototypeDataset, full_source_batches
+from datasets.transforms.nuplan_future import prepare_nuplan_future
+from scripts.build_shape_prototypes import _load_shape
 
 
 def _config():
@@ -30,21 +32,23 @@ def _config():
         route_num=2,
         route_len=2,
         route_state_dim=12,
-        future_len=4,
+        future_len=80,
     )
 
 
 def _write_npz(path, map_name="mini-map", token="window-001", future=None, future_mask=None, marker=0.):
     path.parent.mkdir(parents=True, exist_ok=True)
     if future is None:
-        future = np.array([[0., 0., 0.], [1., 2., math.pi / 2]], dtype=np.float32)
+        future = np.zeros((80, 3), dtype=np.float32)
+        future[1] = [1., 2., math.pi / 2]
+        future_mask = [True, True] + [False] * 78
     fields = dict(
         map_name=np.asarray(map_name),
         token=np.asarray(token),
         ego_current_state=np.full(10, marker, dtype=np.float32),
         ego_agent_future=np.asarray(future, dtype=np.float32),
         neighbor_agents_past=np.zeros((2, 3, 11), dtype=np.float32),
-        neighbor_agents_future=np.zeros((2, 4, 3), dtype=np.float32),
+        neighbor_agents_future=np.zeros((2, len(future), 3), dtype=np.float32),
         static_objects=np.zeros((2, 10), dtype=np.float32),
         lanes=np.zeros((3, 2, 12), dtype=np.float32),
         lanes_speed_limit=np.zeros((3, 1), dtype=np.float32),
@@ -98,6 +102,10 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
             _write_npz(root / relative)
             manifest = self._manifest(Path(directory), [relative])
 
+            config = _config()
+            config.future_len = 12
+            with self.assertRaisesRegex(ValueError, "future_len=80"):
+                NuPlanPrototypeDataset(root, manifest, config)
             dataset = NuPlanPrototypeDataset(root, manifest, _config())
             inputs, target, valid_mask, identity = dataset[0]
 
@@ -105,8 +113,8 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
             self.assertEqual(identity, relative)
             self.assertEqual(tuple(inputs["ego_current_state"].shape), (10,))
             self.assertEqual(tuple(inputs["neighbor_agents_past"].shape), (2, 3, 11))
-            self.assertEqual(tuple(target.shape), (4, 4))
-            self.assertEqual(valid_mask.tolist(), [True, True, False, False])
+            self.assertEqual(tuple(target.shape), (80, 4))
+            self.assertEqual(valid_mask.tolist(), [True, True] + [False] * 78)
             torch.testing.assert_close(target[0], torch.tensor([0., 0., 1., 0.]))
             torch.testing.assert_close(target[1], torch.tensor([1., 2., 0., 1.]), atol=1e-6, rtol=0.)
 
@@ -118,7 +126,6 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
             future[1] = [1., 2., math.pi / 2]
             _write_npz(root / relative, future=future, future_mask=[True, True] + [False] * 78)
             config = _config()
-            config.future_len = 80
             dataset = NuPlanPrototypeDataset(root, self._manifest(Path(directory), [relative]), config)
 
             _, target, valid_mask, _ = dataset[0]
@@ -128,19 +135,61 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
             torch.testing.assert_close(target[1], torch.tensor([1., 2., 0., 1.]), atol=1e-6, rtol=0.)
             torch.testing.assert_close(target[2:], torch.zeros((78, 4)))
 
+    def test_first_crossing_controls_loose_packed_and_dictionary_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = "mini-map_window-001.npz"
+            path = root / name
+            config = _config()
+            manifest = self._manifest(root, [name])
+            future = np.zeros((80, 3), dtype=np.float32)
+            future[:3] = [[4., 0., 0.], [4., 5., math.pi / 2], [-8., 5., math.pi]]
+            _write_npz(path, future=future)
+            with np.load(path, allow_pickle=False) as data:
+                raw = dict(data)
+            raw["neighbor_agents_future"].fill(1.)
+            for mask, message in ((None, "missing ego_future_valid_mask"),
+                                  (np.ones(80, dtype=bool), "extends beyond")):
+                _write_npz(path, future=future, future_mask=mask)
+                with self.assertRaisesRegex(ValueError, message):
+                    NuPlanPrototypeDataset(root, manifest, config)[0]
+                with self.assertRaisesRegex(ValueError, message):
+                    _load_shape(path, 80, name)
+
+            window = prepare_nuplan_future(raw)
+            np.testing.assert_array_equal(window["neighbor_agents_future"][:, :2], 1.)
+            np.testing.assert_array_equal(window["neighbor_agents_future"][:, 2:], 0.)
+            np.savez_compressed(path, **window)
+            packed = root / "pack"
+            index = _write_pack(packed, [(0, [(name, path.read_bytes())])])
+            for dataset in (NuPlanPrototypeDataset(root, manifest, config),
+                            NuPlanPrototypeDataset(packed, manifest, config, pack_manifest=index)):
+                _, target, mask, _ = dataset[0]
+                self.assertEqual(mask.tolist(), [True, True] + [False] * 78)
+                torch.testing.assert_close(target[1], torch.tensor([4., 5., 0., 1.]), atol=1e-6, rtol=0.)
+                torch.testing.assert_close(target[2:], torch.zeros(78, 4))
+            np.testing.assert_allclose(_load_shape(path, 80, name)[-1], [4 / 9, 5 / 9])
+
+    def test_slow_motion_keeps_native_gt_through_frame_80(self):
+        future = np.zeros((81, 3), dtype=np.float32)
+        future[79:, 0] = [0.013, 10.]
+        data = prepare_nuplan_future(dict(ego_agent_future=future, neighbor_agents_future=future[None]))
+        np.testing.assert_array_equal(data["ego_agent_future"], future[:80])
+        np.testing.assert_array_equal(data["ego_future_valid_mask"], np.ones(80, dtype=bool))
+
     def test_rejects_invalid_explicit_future_masks_and_nonzero_padding(self):
         bad_masks = (
-            (np.ones(4, dtype=np.uint8), "must be bool"),
-            (np.array([True, False, True, False]), "contiguous true prefix"),
-            (np.zeros(4, dtype=np.bool_), "nonempty contiguous true prefix"),
-            (np.array([True, True, False], dtype=np.bool_), r"shape \(4,\)"),
+            (np.ones(80, dtype=np.uint8), "must be bool"),
+            (np.isin(np.arange(80), [0, 2]), "contiguous true prefix"),
+            (np.zeros(80, dtype=np.bool_), "nonempty contiguous true prefix"),
+            (np.array([True, True, False], dtype=np.bool_), r"shape \(80,\)"),
         )
         for mask, message in bad_masks:
             with self.subTest(mask=mask):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory) / "npz"
                     relative = "mini-map_window-001.npz"
-                    _write_npz(root / relative, future=np.zeros((4, 3), dtype=np.float32), future_mask=mask)
+                    _write_npz(root / relative, future=np.zeros((80, 3), dtype=np.float32), future_mask=mask)
                     dataset = NuPlanPrototypeDataset(root, self._manifest(Path(directory), [relative]), _config())
                     with self.assertRaisesRegex(ValueError, message):
                         dataset[0]
@@ -149,7 +198,7 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
             root = Path(directory) / "npz"
             relative = "mini-map_window-001.npz"
             _write_npz(root / relative, future=np.zeros((3, 3), dtype=np.float32),
-                       future_mask=[True, True, False, False])
+                       future_mask=[True, True] + [False] * 78)
             dataset = NuPlanPrototypeDataset(root, self._manifest(Path(directory), [relative]), _config())
             with self.assertRaisesRegex(ValueError, "length must match"):
                 dataset[0]
@@ -157,9 +206,9 @@ class NuPlanPrototypeDatasetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "npz"
             relative = "mini-map_window-001.npz"
-            future = np.zeros((4, 3), dtype=np.float32)
+            future = np.zeros((80, 3), dtype=np.float32)
             future[3, 0] = 1.
-            _write_npz(root / relative, future=future, future_mask=[True, True, False, False])
+            _write_npz(root / relative, future=future, future_mask=[True, True] + [False] * 78)
             dataset = NuPlanPrototypeDataset(root, self._manifest(Path(directory), [relative]), _config())
             with self.assertRaisesRegex(ValueError, "must be zero padded"):
                 dataset[0]

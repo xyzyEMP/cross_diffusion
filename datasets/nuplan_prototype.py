@@ -10,12 +10,15 @@ from torch.utils.data import Dataset
 
 from datasets.paired_transfer_dataset import INPUT_KEYS
 from datasets.nuplan_packed_source import PackedNuPlanSource
+from datasets.transforms.nuplan_future import FUTURE_FRAMES, read_future
 
 
 class NuPlanPrototypeDataset(Dataset):
     """Lazy adapter for official Diffusion Planner nuPlan feature windows."""
 
     def __init__(self, root, manifest, config, pack_manifest=None):
+        if config.future_len != FUTURE_FRAMES:
+            raise ValueError(f"NPZ windows require future_len={FUTURE_FRAMES}")
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError(f"Source data root is not a directory: {self.root}")
@@ -117,37 +120,16 @@ class NuPlanPrototypeDataset(Dataset):
             if set(inputs) != INPUT_KEYS:
                 raise AssertionError("NuPlan observation fields differ from INPUT_KEYS")
 
-            future = np.asarray(data["ego_agent_future"])
-            if (future.ndim != 2 or future.shape[1] != 3
-                    or not 1 <= len(future) <= c.future_len
-                    or not np.issubdtype(future.dtype, np.number)):
-                raise ValueError(
-                    f"{sample_id}: ego_agent_future must be numeric [1..{c.future_len},3], got {future.shape}")
-            valid_count = len(future)
-            if "ego_future_valid_mask" in data:
-                future_mask = np.asarray(data["ego_future_valid_mask"])
-                if future_mask.shape != (c.future_len,) or future_mask.dtype != np.bool_:
-                    raise ValueError(
-                        f"{sample_id}: ego_future_valid_mask must be bool with shape ({c.future_len},), "
-                        f"got {future_mask.shape}")
-                if len(future) != len(future_mask):
-                    raise ValueError(
-                        f"{sample_id}: ego_future_valid_mask length must match ego_agent_future rows")
-                if not future_mask.any() or (future_mask[1:] & ~future_mask[:-1]).any():
-                    raise ValueError(
-                        f"{sample_id}: ego_future_valid_mask must be a nonempty contiguous true prefix")
-                valid_count = int(future_mask.sum())
-                if np.any(future[valid_count:] != 0):
-                    raise ValueError(
-                        f"{sample_id}: invalid ego_agent_future rows must be zero padded")
+            future, mask = read_future(data, sample_id)
+            valid_count = int(mask.sum())
             future = torch.as_tensor(future[:valid_count], dtype=torch.float32)
             if not torch.isfinite(future).all():
-                raise ValueError(f"{sample_id}: ego_agent_future contains non-finite values")
+                raise ValueError(f"{sample_id}: ego_agent_future exceeds float32 range")
             trajectory = torch.zeros((c.future_len, 4), dtype=torch.float32)
             trajectory[:valid_count, :2] = future[:, :2]
             trajectory[:valid_count, 2] = future[:, 2].cos()
             trajectory[:valid_count, 3] = future[:, 2].sin()
-            valid_mask = torch.arange(c.future_len) < valid_count
+            valid_mask = torch.from_numpy(mask)
 
         return inputs, trajectory, valid_mask, sample_id
 

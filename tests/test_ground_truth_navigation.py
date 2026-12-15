@@ -68,6 +68,19 @@ class GroundTruthNavigationTests(unittest.TestCase):
         self.assertEqual((row["termination_reason"], row["actions"], row["success"]), ("success", 1, 1))
         self.assertEqual(navigation.checked_paths, [])
 
+    def test_ground_truth_cursor_advances_by_action_distance(self):
+        truth = np.asarray([[0., 0.], [.2, 0.], [.2, .02], [.2, .04], [.4, .04]])
+        record = rollout_record(truth[-1])
+        navigation = FakeNavigation()
+        with (mock.patch("scripts.evaluate_transfer.MAX_ACTIONS", 2),
+              mock.patch("scripts.evaluate_transfer.corridor_features", side_effect=fake_corridor_features)):
+            row = native_rollout(record, feature_config(), None, navigation, 0,
+                                 ground_truth_path=truth, action_distance_m=.2)
+
+        self.assertEqual(row["termination_reason"], "timeout")
+        np.testing.assert_allclose(navigation.checked_paths[0][-1], [.2, 0.])
+        np.testing.assert_allclose(navigation.checked_paths[1][-1], [.36, .04])
+
     def test_rejects_invalid_ground_truth_endpoints_and_nonfinite_values(self):
         record = rollout_record([1., 0.])
         for path in (

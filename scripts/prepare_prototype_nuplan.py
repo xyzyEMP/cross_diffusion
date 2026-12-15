@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 
+from datasets.transforms.nuplan_future import prepare_nuplan_future
+
 
 _DP = None
 _CONFIG = None
@@ -74,7 +76,11 @@ def _load_dp_source(root):
     from nuplan.planning.utils.multithreading.worker_parallel import SingleMachineParallelExecutor
     from diffusion_planner.data_process.data_processor import DataProcessor
 
-    return data_process, NuPlanScenarioBuilder, ScenarioFilter, SingleMachineParallelExecutor, DataProcessor
+    class NuPlanWindowProcessor(DataProcessor):
+        def save_to_disk(self, dir, data):
+            super().save_to_disk(dir, prepare_nuplan_future(data))
+
+    return data_process, NuPlanScenarioBuilder, ScenarioFilter, SingleMachineParallelExecutor, NuPlanWindowProcessor
 
 
 def _initialize_worker(dp_root, raw_root, map_root, dimensions):

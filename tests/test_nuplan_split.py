@@ -9,16 +9,19 @@ from datasets import nuplan_split
 
 
 class NuPlanSplitTests(unittest.TestCase):
-    def test_writes_exact_train_subset_in_pack_order(self):
+    def test_writes_exact_train_subset_in_canonical_source_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             split_run = root / "split_run"
             split_run.mkdir()
             pack_root = root / "pack"
             pack_root.mkdir()
-            destination = root / "consumer_run"
+            destination = root / "consumer_run" / "manifest.json"
+            destination.parent.mkdir()
 
             names = ["map_c.npz", "map_a.npz", "map_b.npz"]
+            source_list = root / "training.json"
+            source_list.write_text(json.dumps(["map_a.npz", "map_b.npz", "map_c.npz"]))
             logs = {"log-a": "train", "log-b": "val"}
             (split_run / "logs.json").write_text(json.dumps(logs))
             mapping_db = split_run / "mapping.sqlite"
@@ -43,7 +46,7 @@ class NuPlanSplitTests(unittest.TestCase):
                     "val": {"samples": 1, "logs": 1},
                 },
                 "mapping_db": str(mapping_db),
-                "source_npz_list": "/approved/training.json",
+                "source_npz_list": str(source_list),
                 "git_commit": "commit",
             }))
             (pack_root / "shard.pack").write_bytes(b"abc")
@@ -58,6 +61,7 @@ class NuPlanSplitTests(unittest.TestCase):
             pack_manifest = pack_root / "manifest.json"
             pack_manifest.write_text(json.dumps({
                 "format_version": 1, "sample_count": 3, "source_list_count": 3,
+                "source_list": str(source_list),
                 "shards": [{
                     "shard_id": 0, "pack": "shard.pack", "index": "shard.index.json",
                     "sample_count": 3, "pack_size": 3,
@@ -70,10 +74,10 @@ class NuPlanSplitTests(unittest.TestCase):
                 )
 
             manifest_path = Path(provenance["manifest_path"])
-            self.assertEqual(json.loads(manifest_path.read_text()), ["map_c.npz", "map_a.npz"])
+            self.assertEqual(json.loads(manifest_path.read_text()), ["map_a.npz", "map_c.npz"])
             self.assertEqual(provenance["train_size"], 2)
             self.assertEqual(provenance["seed"], 11)
-            self.assertEqual(provenance["sample_order"], "pack shard/index order")
+            self.assertEqual(provenance["sample_order"], "canonical source list order")
 
 
 if __name__ == "__main__":
